@@ -1,0 +1,20 @@
+[package]
+name = "polestar-diag-cli"
+version = "0.0.1"
+description = "Command-line interface for polestar-diag"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "polestar-diag"
+path = "src/main.rs"
+
+[dependencies]
+cma = { path = "../cma" }
+uds-dtc = { path = "../uds-dtc" }
+transport = { path = "../transport" }
+
+[lints]
+workspace = true

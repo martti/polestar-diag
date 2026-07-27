@@ -1,0 +1,11 @@
+[package]
+name = "uds-dtc"
+version = "0.0.1"
+description = "Decoder for ISO 14229-1 / SAE J2012 Diagnostic Trouble Codes"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

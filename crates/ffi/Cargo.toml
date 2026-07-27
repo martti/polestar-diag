@@ -1,0 +1,33 @@
+[package]
+name = "pohjannaula"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# Note: this crate deliberately does NOT enable `[lints] workspace = true`.
+# The workspace forbids `unsafe_code`, but UniFFI's generated scaffolding
+# contains `unsafe` blocks, and `forbid` cannot be relaxed locally.
+
+[lib]
+name = "pohjannaula"
+crate-type = ["staticlib", "cdylib", "lib"]
+
+# Host-only helper used at build time to emit the Swift/Kotlin bindings.
+# Gated behind a feature so the iOS staticlib build doesn't pull CLI deps.
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["uniffi-cli"]
+
+[features]
+uniffi-cli = ["uniffi/cli"]
+
+[dependencies]
+uniffi = { version = "0.28" }
+thiserror = "2"
+cma = { path = "../cma" }
+uds-dtc = { path = "../uds-dtc" }
+transport = { path = "../transport" }
+if-addrs = "0.15"

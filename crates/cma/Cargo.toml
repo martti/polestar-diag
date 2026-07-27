@@ -1,0 +1,19 @@
+[package]
+name = "cma"
+version = "0.0.1"
+description = "Polestar 2 / Volvo CMA platform data: ECU registry, DTC dictionary"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+uds-dtc = { path = "../uds-dtc" }
+transport = { path = "../transport" }
+
+[build-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/uds-dtc",
+    "crates/cma",
+    "crates/transport",
+    "crates/cli",
+    "crates/gui",
+    "crates/ffi",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/martti/polestar-diag"
+rust-version = "1.75"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
