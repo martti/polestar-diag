@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 if-addrs = "0.15"
+# Binding a TCP socket to the cable's address before connecting.
+socket2 = "0.6"
 thiserror = "2"
 
 [dev-dependencies]

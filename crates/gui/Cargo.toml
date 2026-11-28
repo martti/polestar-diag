@@ -14,8 +14,46 @@ path = "src/main.rs"
 [dependencies]
 cma = { path = "../cma" }
 transport = { path = "../transport" }
-eframe = "0.37"
+# eframe's defaults minus accesskit (screen-reader support), which on Linux
+# would pull in a second, older zbus.
+eframe = { version = "0.37", default-features = false, features = [
+    "clipboard",
+    "default_fonts",
+    "links",
+    "system_fonts",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
 uds-dtc = { path = "../uds-dtc" }
+if-addrs = "0.15"
+
+# NetworkManager over D-Bus, to give the cable a link-local address on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy"] }
+
+# Reading the wired ports' link and IPv4 settings for the connect screen
+# (both already in the tree through eframe).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-system-configuration = { version = "0.3", default-features = false, features = [
+    "std",
+    "SCDynamicStore",
+    "SCNetworkConfiguration",
+    "SCPreferences",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
@@ -31,5 +69,9 @@ copyright = "2026"
 [package.metadata.bundle.osx]
 minimum_system_version = "10.15"
 
-[lints]
-workspace = true
+# The workspace lints, except that unsafe code is denied rather than
+# forbidden, so the macOS and Windows network readers in `linklocal` can
+# allow it for their system calls.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"

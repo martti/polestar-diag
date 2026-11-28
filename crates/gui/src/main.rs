@@ -8,6 +8,8 @@
 
 /// Top-level app: window layout, tab bar and command dispatch.
 pub mod app;
+/// Link-local address setup for the diagnostic cable on Linux.
+pub mod linklocal;
 /// The individual UI tabs.
 pub mod tabs;
 /// Colours, fonts and shared widget helpers.
@@ -21,6 +23,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([800.0, 900.0])
+            // Keep in step with `app::MIN_WINDOW`; the app shrinks the window
+            // on the first frames if the screen is shorter than this.
             .with_min_inner_size([600.0, 500.0])
             .with_title("Polestar Diagnostics"),
         ..Default::default()

@@ -52,6 +52,24 @@ pub struct AppState {
     /// Closes the open connection from the UI thread, so Disconnect works
     /// even while a read is waiting on the car.
     pub abort: Option<transport::connection::AbortHandle>,
+    /// Vehicles found by the last network scan; `None` before the first scan.
+    pub discovered: Option<Vec<FoundVehicle>>,
+    /// True while a network scan is running.
+    pub discovering: bool,
+    /// Set by the UI to stop a running scan; checked between attempts.
+    pub stop_scan: bool,
+    /// Status changes and raw errors, oldest first, for the connect
+    /// screen's log (at most [`LOG_LINES`]; never VINs).
+    pub log: Vec<String>,
+}
+
+/// A vehicle that answered the DoIP discovery broadcast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundVehicle {
+    /// Address of its DoIP gateway.
+    pub ip: IpAddr,
+    /// VIN from the announcement, when it was valid text.
+    pub vin: Option<String>,
 }
 
 /// Everything the battery tab shows.
@@ -202,10 +220,20 @@ pub struct DidScanData {
 
 /// A request from the UI to the background worker.
 pub enum Command {
+    /// Look for vehicles on the network (DoIP discovery) and list them in
+    /// [`AppState::discovered`]; doesn't connect.
+    Discover,
     /// Connect to the car over DoIP.
     Connect {
-        /// Car IP address as typed; `None` finds the car by DoIP discovery.
-        ip: Option<String>,
+        /// Gateway IP address, picked from the scan results or typed.
+        ip: String,
+        /// VIN from the scan, shown in the connection bar.
+        vin: Option<String>,
+    },
+    /// Ask NetworkManager to give `iface` a link-local address (Linux).
+    SetupLinkLocal {
+        /// Wired interface name, e.g. `enp3s0`.
+        iface: String,
     },
     /// Read the battery tab data.
     ReadBattery,
@@ -309,72 +337,87 @@ pub fn spawn_worker(
                     }
                 }
                 match cmd {
-                    Command::Connect { ip } => {
-                        set_status(&state, &ctx, "Discovering...");
-                        let car_ip = match ip {
-                            Some(s) => match s.parse::<IpAddr>() {
-                                Ok(a) => a,
-                                Err(e) => {
-                                    set_status(&state, &ctx, &format!("Bad IP: {}", e));
-                                    continue;
-                                }
-                            },
-                            None => {
-                                let bind = discovery::find_doip_interface()
-                                    .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                                // On macOS the first discovery trips the Local Network
-                                // permission prompt, and the broadcast fails until the
-                                // user clicks Allow. There's no API to await that grant,
-                                // so retry within a window instead of erroring out
-                                // immediately — once permission lands a retry succeeds.
-                                let deadline = Instant::now() + Duration::from_secs(60);
-                                let mut found: Option<(IpAddr, Option<String>)> = None;
-                                loop {
-                                    match discovery::probe(bind, Duration::from_secs(3)) {
-                                        Ok(v) if !v.is_empty() => {
-                                            found = Some((
-                                                v[0].ip,
-                                                v[0].vin_str().map(|s| s.to_string()),
-                                            ));
-                                            break;
-                                        }
-                                        Ok(_) => set_status(
-                                            &state,
-                                            &ctx,
-                                            "Discovering… (allow Local Network access if prompted)",
-                                        ),
-                                        Err(_) => set_status(
-                                            &state,
-                                            &ctx,
-                                            "Waiting for Local Network permission…",
-                                        ),
-                                    }
-                                    if Instant::now() >= deadline {
+                    Command::Discover => {
+                        {
+                            let mut s = state.lock().unwrap();
+                            s.discovering = true;
+                            s.discovered = None;
+                            s.stop_scan = false;
+                        }
+                        set_status(&state, &ctx, "Scanning the network…");
+                        let found = discover_vehicles(&state, &ctx);
+                        let stopped = std::mem::take(&mut state.lock().unwrap().stop_scan);
+                        let status = match found.len() {
+                            0 if stopped => "Scan stopped".to_string(),
+                            0 => no_vehicle_found_message(),
+                            1 => "Found 1 vehicle".to_string(),
+                            n => format!("Found {n} vehicles"),
+                        };
+                        let mut s = state.lock().unwrap();
+                        s.discovering = false;
+                        s.discovered = Some(found);
+                        s.status = status;
+                        ctx.request_repaint();
+                    }
+
+                    Command::SetupLinkLocal { iface } => {
+                        set_status(
+                            &state,
+                            &ctx,
+                            &format!("Asking NetworkManager to set up {iface}…"),
+                        );
+                        let msg = match crate::linklocal::setup_with_network_manager(&iface) {
+                            Ok(()) => {
+                                // The address takes a few seconds (address conflict probing).
+                                let deadline = Instant::now() + Duration::from_secs(15);
+                                let mut ready = false;
+                                while Instant::now() < deadline {
+                                    if !matches!(
+                                        crate::linklocal::cable_state(),
+                                        crate::linklocal::CableState::NeedsAddress(ref n) if *n == iface
+                                    ) {
+                                        ready = true;
                                         break;
                                     }
                                     std::thread::sleep(Duration::from_millis(500));
                                 }
-                                match found {
-                                    Some((ip, vin)) => {
-                                        if let Some(vin) = vin {
-                                            state.lock().unwrap().vin = Some(vin);
-                                        }
-                                        ip
-                                    }
-                                    None => {
-                                        set_status(
-                                        &state,
-                                        &ctx,
-                                        "No vehicle found (check cable and Local Network permission)",
-                                    );
-                                        continue;
-                                    }
+                                if ready {
+                                    format!(
+                                        "{iface} has a link-local address now; scan the network"
+                                    )
+                                } else {
+                                    format!("Link-local requested on {iface}; no address yet, try scanning in a moment")
                                 }
                             }
+                            Err(e) => format!(
+                                "Couldn't set up {iface}: {e}. Use the commands below instead."
+                            ),
                         };
+                        set_status(&state, &ctx, &msg);
+                    }
+
+                    Command::Connect { ip, vin } => {
+                        let car_ip = match ip.trim().parse::<IpAddr>() {
+                            Ok(a) => a,
+                            Err(e) => {
+                                set_status(&state, &ctx, &format!("Bad IP: {}", e));
+                                continue;
+                            }
+                        };
+                        state.lock().unwrap().vin = vin;
 
                         set_status(&state, &ctx, &format!("Connecting to {}...", car_ip));
-                        match Connection::open(car_ip) {
+                        // From the cable's own address, like the scan.
+                        let local = match car_ip {
+                            IpAddr::V4(v4) if v4.is_link_local() => {
+                                Some(IpAddr::V4(scan_address())).filter(|l| !l.is_unspecified())
+                            }
+                            _ => None,
+                        };
+                        if let Some(local) = local {
+                            log(&state, &ctx, &format!("connecting from {local}"));
+                        }
+                        match Connection::open_from(car_ip, local) {
                             Ok(unact) => match unact.activate_routing() {
                                 Ok(mut c) => {
                                     c.start_keepalive();
@@ -382,13 +425,28 @@ pub fn spawn_worker(
                                     conn = Some(c);
                                     let mut s = state.lock().unwrap();
                                     s.abort = abort;
+                                    s.discovered = None;
                                     s.connected = true;
                                     s.status = "Connected".to_string();
                                     ctx.request_repaint();
                                 }
-                                Err(e) => set_status(&state, &ctx, &format!("Routing: {}", e)),
+                                Err(e) => {
+                                    log(
+                                        &state,
+                                        &ctx,
+                                        &format!("routing activation with {car_ip}: {e:?}"),
+                                    );
+                                    set_status(&state, &ctx, &format!("Routing: {}", e))
+                                }
                             },
-                            Err(e) => set_status(&state, &ctx, &format!("TCP: {}", e)),
+                            Err(e) => {
+                                log(
+                                    &state,
+                                    &ctx,
+                                    &format!("TCP connect to {car_ip}:13400: {e:?}"),
+                                );
+                                set_status(&state, &ctx, &format!("TCP: {}", e))
+                            }
                         }
                     }
 
@@ -615,9 +673,160 @@ pub fn spawn_worker(
     })
 }
 
+/// Broadcast DoIP discovery and collect every vehicle that answers, one
+/// entry per address. Retries until something answers or the window ends:
+/// 60 s on macOS, where the first broadcast fails until the user allows
+/// Local Network access (there's no API to wait for that grant), 10 s
+/// elsewhere. Stops early when the UI sets [`AppState::stop_scan`]; each
+/// attempt listens for 1.5 s (cars answer within milliseconds).
+fn discover_vehicles(state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> Vec<FoundVehicle> {
+    let window = if cfg!(target_os = "macos") { 60 } else { 10 };
+    let deadline = Instant::now() + Duration::from_secs(window);
+    let stopped = || state.lock().unwrap().stop_scan;
+    let mut last_from = None;
+    loop {
+        if stopped() {
+            return Vec::new();
+        }
+        // Looked up each round: the address can arrive during the scan.
+        let from = scan_address();
+        if last_from != Some(from) {
+            log(state, ctx, &format!("broadcasting from {from}"));
+            last_from = Some(from);
+        }
+        match discovery::probe(from, Duration::from_millis(1500)) {
+            Ok(v) if !v.is_empty() => {
+                for found in &v {
+                    log(state, ctx, &format!("answer from {}", found.ip));
+                }
+                return unique_vehicles(&v);
+            }
+            Ok(_) => set_status(state, ctx, "Scanning the network…"),
+            Err(e) => {
+                log(state, ctx, &format!("probe from {from}: {e:?}"));
+                if cfg!(target_os = "macos") {
+                    set_status(state, ctx, "Waiting for Local Network permission…")
+                } else {
+                    set_status(state, ctx, &format!("Scanning the network… ({e})"))
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Vec::new();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The address to broadcast from: the link-local address of the wired port
+/// the cable check found ready, else the best link-local address on any
+/// interface, else all interfaces. Other interfaces can have link-local
+/// addresses too (a stopped VPN adapter on Windows), so the cable's own
+/// port comes first.
+fn scan_address() -> Ipv4Addr {
+    match crate::linklocal::cable_state() {
+        crate::linklocal::CableState::Ready { address, .. } => address,
+        _ => discovery::find_doip_interface().unwrap_or(Ipv4Addr::UNSPECIFIED),
+    }
+}
+
+/// One [`FoundVehicle`] per address, in the order they answered.
+fn unique_vehicles(found: &[discovery::DiscoveredVehicle]) -> Vec<FoundVehicle> {
+    let mut out: Vec<FoundVehicle> = Vec::new();
+    for v in found {
+        if !out.iter().any(|o| o.ip == v.ip) {
+            out.push(FoundVehicle {
+                ip: v.ip,
+                vin: v.vin_str().map(str::to_string),
+            });
+        }
+    }
+    out
+}
+
+/// Status line after a scan that found nothing, naming the likely cause.
+fn no_vehicle_found_message() -> String {
+    use crate::linklocal::CableState;
+    match crate::linklocal::cable_state() {
+        CableState::NeedsAddress(name) => {
+            return format!("No vehicle found: {name} has no 169.254.x.x address (see below)")
+        }
+        CableState::Waiting(label) => {
+            return format!(
+                "No vehicle found: {label} has no 169.254.x.x address yet; \
+                 the system assigns one within a minute, then scan again"
+            )
+        }
+        CableState::FixedAddress(label) => {
+            return format!("No vehicle found: {label} has a fixed IP address (see below)")
+        }
+        CableState::NotSetUp(label) => {
+            return format!(
+                "No vehicle found: {label} isn't set up in the network settings (see below)"
+            )
+        }
+        CableState::NoAdapter => {
+            return "No vehicle found: no wired Ethernet port (plug in the Ethernet adapter)"
+                .to_string()
+        }
+        CableState::OtherNetwork(names) => {
+            return format!(
+                "No vehicle found: {} is connected to another network",
+                names[0]
+            )
+        }
+        CableState::NoLink(names) => {
+            return format!(
+                "No vehicle found: {} has no link (cable not in the car, or the car isn't awake)",
+                names[0]
+            )
+        }
+        CableState::Fine | CableState::Ready { .. } => {}
+    }
+    if cfg!(target_os = "macos") {
+        "No vehicle found (check the cable, accessory mode and Local Network permission)"
+            .to_string()
+    } else {
+        "No vehicle found (check the cable and that the car is in accessory mode)".to_string()
+    }
+}
+
 fn set_status(state: &Arc<Mutex<AppState>>, ctx: &egui::Context, msg: &str) {
-    state.lock().unwrap().status = msg.to_string();
+    {
+        let mut s = state.lock().unwrap();
+        if s.status != msg {
+            push_log(&mut s.log, msg);
+        }
+        s.status = msg.to_string();
+    }
     ctx.request_repaint();
+}
+
+/// Lines kept in [`AppState::log`].
+pub const LOG_LINES: usize = 200;
+
+/// Add a line to the log (not the status line), e.g. a raw error.
+fn log(state: &Arc<Mutex<AppState>>, ctx: &egui::Context, msg: &str) {
+    push_log(&mut state.lock().unwrap().log, msg);
+    ctx.request_repaint();
+}
+
+/// Append `msg` with the time since the app started, dropping the oldest
+/// line past [`LOG_LINES`] and skipping a repeat of the last message.
+pub fn push_log(log: &mut Vec<String>, msg: &str) {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let t = START.get_or_init(Instant::now).elapsed().as_secs_f64();
+    let last_msg = log
+        .last()
+        .and_then(|l| l.trim_start().split_once("  "))
+        .map(|(_, m)| m);
+    if last_msg == Some(msg) {
+        return;
+    }
+    log.push(format!("{t:8.3}  {msg}"));
+    if log.len() > LOG_LINES {
+        log.remove(0);
+    }
 }
 
 fn read_battery(
@@ -1221,5 +1430,51 @@ pub fn demo_state() -> AppState {
         scan_progress: None,
         live: None,
         abort: None,
+        discovered: None,
+        discovering: false,
+        stop_scan: false,
+        log: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn announced(last: u8, vin: &[u8; 17]) -> discovery::DiscoveredVehicle {
+        discovery::DiscoveredVehicle {
+            ip: IpAddr::V4(Ipv4Addr::new(169, 254, 4, last)),
+            vin: *vin,
+            logical_address: 0x1021,
+            eid: [0; 6],
+        }
+    }
+
+    #[test]
+    fn log_skips_repeats_and_keeps_the_newest_lines() {
+        let mut log = Vec::new();
+        push_log(&mut log, "Scanning the network…");
+        push_log(&mut log, "Scanning the network…");
+        push_log(&mut log, "TCP connect to 169.254.1.2:13400: timed out");
+        assert_eq!(log.len(), 2);
+        assert!(log[1].ends_with("  TCP connect to 169.254.1.2:13400: timed out"));
+        for i in 0..LOG_LINES + 5 {
+            push_log(&mut log, &format!("line {i}"));
+        }
+        assert_eq!(log.len(), LOG_LINES);
+        assert!(log
+            .last()
+            .unwrap()
+            .ends_with(&format!("line {}", LOG_LINES + 4)));
+    }
+
+    #[test]
+    fn scan_results_list_each_address_once() {
+        let a = announced(10, b"LPSVSEDEXXXXXXXXX");
+        let b = announced(11, &[0xFF; 17]);
+        let found = unique_vehicles(&[a.clone(), b, a]);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].vin.as_deref(), Some("LPSVSEDEXXXXXXXXX"));
+        assert_eq!(found[1].vin, None);
     }
 }

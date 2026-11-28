@@ -59,22 +59,38 @@ impl DiscoveredVehicle {
 /// DoIP over Ethernet uses link-local addressing. When the OBD-II cable is
 /// plugged in, the host typically gets a 169.254.x.x address on that
 /// interface via APIPA/auto-configuration. This function finds it so we
-/// can bind to the right interface for discovery broadcasts.
+/// can bind to the right interface for discovery broadcasts: the first of
+/// [`find_doip_interfaces`].
 ///
 /// Returns `None` if no link-local interface exists (e.g. cable not
 /// plugged in, or the interface hasn't auto-configured yet).
 pub fn find_doip_interface() -> Option<Ipv4Addr> {
-    let addrs = if_addrs::get_if_addrs().ok()?;
-    addrs
-        .iter()
-        .filter_map(|iface| match iface.addr {
-            if_addrs::IfAddr::V4(ref v4) => Some(v4.ip),
-            _ => None,
-        })
-        .find(|ip| {
-            let octets = ip.octets();
-            octets[0] == LINK_LOCAL_PREFIX[0] && octets[1] == LINK_LOCAL_PREFIX[1]
-        })
+    find_doip_interfaces().into_iter().next()
+}
+
+/// Every 169.254.x.x address on this machine, those on interfaces that are
+/// up first. A down interface can keep a link-local address (a stopped VPN
+/// adapter on Windows does), and broadcasting from it reaches nothing, so
+/// those come last.
+pub fn find_doip_interfaces() -> Vec<Ipv4Addr> {
+    let Ok(addrs) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    link_local_up_first(addrs.iter().filter_map(|iface| match iface.addr {
+        if_addrs::IfAddr::V4(ref v4) => Some((iface.is_oper_up(), v4.ip)),
+        _ => None,
+    }))
+}
+
+/// The link-local addresses among `(interface up, address)` pairs, those
+/// on interfaces that are up first, otherwise in the order given.
+fn link_local_up_first(addrs: impl IntoIterator<Item = (bool, Ipv4Addr)>) -> Vec<Ipv4Addr> {
+    let mut found: Vec<(bool, Ipv4Addr)> = addrs
+        .into_iter()
+        .filter(|(_, ip)| ip.octets()[..2] == LINK_LOCAL_PREFIX)
+        .collect();
+    found.sort_by_key(|(up, _)| !up);
+    found.into_iter().map(|(_, ip)| ip).collect()
 }
 
 /// Listen passively for the first Vehicle Announcement on UDP/13400.
@@ -235,6 +251,18 @@ mod tests {
             eid: [0; 6],
         };
         assert_eq!(v.vin_str(), None);
+    }
+
+    #[test]
+    fn link_local_addresses_on_interfaces_that_are_up_come_first() {
+        let down_vpn = (false, Ipv4Addr::new(169, 254, 83, 107));
+        let lan = (true, Ipv4Addr::new(192, 168, 1, 20));
+        let cable = (true, Ipv4Addr::new(169, 254, 12, 34));
+        assert_eq!(
+            link_local_up_first([down_vpn, lan, cable]),
+            vec![cable.1, down_vpn.1]
+        );
+        assert!(link_local_up_first([lan]).is_empty());
     }
 
     #[test]

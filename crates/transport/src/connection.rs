@@ -127,9 +127,30 @@ pub struct Connection {
 
 impl Connection {
     /// Open a TCP connection to a DoIP entity. Does NOT activate routing yet.
+    ///
+    /// A link-local car address is reached from this machine's best
+    /// link-local address ([`find_doip_interface`](crate::discovery::find_doip_interface)),
+    /// as with [`open_from`](Self::open_from).
     pub fn open(addr: IpAddr) -> Result<UnactivatedConnection> {
-        let stream =
-            TcpStream::connect_timeout(&SocketAddr::new(addr, DOIP_PORT), CONNECT_TIMEOUT)?;
+        let local = match addr {
+            IpAddr::V4(v4) if v4.is_link_local() => {
+                crate::discovery::find_doip_interface().map(IpAddr::V4)
+            }
+            _ => None,
+        };
+        Self::open_from(addr, local)
+    }
+
+    /// Open a TCP connection to a DoIP entity from the local address
+    /// `local`, when given. Does NOT activate routing yet.
+    ///
+    /// Binding to the cable's own address makes the connection leave
+    /// through that interface. Without it the system picks the interface
+    /// from its routing table, which on Windows can be another adapter that
+    /// also claims `169.254.0.0/16` (a stopped VPN adapter), and the
+    /// connection times out.
+    pub fn open_from(addr: IpAddr, local: Option<IpAddr>) -> Result<UnactivatedConnection> {
+        let stream = connect_from(SocketAddr::new(addr, DOIP_PORT), local)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         Ok(UnactivatedConnection { stream })
@@ -323,10 +344,40 @@ pub fn diagnostic_message(source: u16, target: u16, uds: Vec<u8>) -> Message {
     }
 }
 
+/// TCP connect to `target` within [`CONNECT_TIMEOUT`], from `local` when
+/// given.
+fn connect_from(target: SocketAddr, local: Option<IpAddr>) -> std::io::Result<TcpStream> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let Some(local) = local else {
+        return TcpStream::connect_timeout(&target, CONNECT_TIMEOUT);
+    };
+    let socket = Socket::new(
+        Domain::for_address(target),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    socket.bind(&SocketAddr::new(local, 0).into())?;
+    socket.connect_timeout(&target.into(), CONNECT_TIMEOUT)?;
+    Ok(socket.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn connects_from_the_given_local_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let stream = connect_from(target, Some(local)).unwrap();
+        assert_eq!(stream.local_addr().unwrap().ip(), local);
+        let (_, peer) = listener.accept().unwrap();
+        assert_eq!(peer.ip(), local);
+        // Without a local address it connects as usual.
+        assert!(connect_from(target, None).is_ok());
+    }
 
     /// A connected pair: our `Connection` and the "gateway" end.
     fn pair() -> (Connection, TcpStream) {

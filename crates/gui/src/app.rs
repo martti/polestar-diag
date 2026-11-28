@@ -26,6 +26,11 @@ pub struct DiagApp {
     ip_input: String,
     did_scan_state: tabs::did_scan::DidScanState,
     live_state: tabs::live::LiveState,
+    /// Demo mode: no real cable, so the connect screen doesn't check it.
+    demo: bool,
+    /// Frames left in which to fit the window to the screen; the screen
+    /// size can be unknown for the first few.
+    fit_tries: u8,
     _worker: std::thread::JoinHandle<()>,
 }
 
@@ -35,8 +40,13 @@ impl DiagApp {
     pub fn new(ctx: &egui::Context, demo: bool) -> Self {
         theme::apply(ctx);
 
+        // Demo starts on the connect screen too: Scan finds a sample car and
+        // Connect loads the sample data.
         let initial = if demo {
-            worker::demo_state()
+            AppState {
+                status: "Demo mode: scan to find the sample car".to_string(),
+                ..AppState::default()
+            }
         } else {
             AppState::default()
         };
@@ -48,6 +58,43 @@ impl DiagApp {
             std::thread::spawn(move || {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
+                        Command::Discover => {
+                            {
+                                let mut s = demo_state.lock().unwrap();
+                                s.discovering = true;
+                                s.discovered = None;
+                                s.stop_scan = false;
+                                s.status = "Scanning the network…".to_string();
+                            }
+                            demo_ctx.request_repaint();
+                            // Long enough to try Stop.
+                            for _ in 0..20 {
+                                if demo_state.lock().unwrap().stop_scan {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                            let mut s = demo_state.lock().unwrap();
+                            s.discovering = false;
+                            if std::mem::take(&mut s.stop_scan) {
+                                s.discovered = Some(Vec::new());
+                                s.status = "Scan stopped".to_string();
+                                demo_ctx.request_repaint();
+                                continue;
+                            }
+                            s.discovered = Some(vec![worker::FoundVehicle {
+                                ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 4, 10)),
+                                vin: Some("LPSVSEDEXXXXXXXXX".to_string()),
+                            }]);
+                            s.status = "Found 1 vehicle".to_string();
+                            demo_ctx.request_repaint();
+                            continue;
+                        }
+                        Command::Connect { .. } => {
+                            *demo_state.lock().unwrap() = worker::demo_state();
+                            demo_ctx.request_repaint();
+                            continue;
+                        }
                         Command::StartLive { selected } => {
                             {
                                 let mut s = demo_state.lock().unwrap();
@@ -223,6 +270,8 @@ impl DiagApp {
             ip_input: String::new(),
             did_scan_state: tabs::did_scan::DidScanState::default(),
             live_state: tabs::live::LiveState::default(),
+            demo,
+            fit_tries: 10,
             _worker: worker_handle,
         }
     }
@@ -230,16 +279,47 @@ impl DiagApp {
 
 impl eframe::App for DiagApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.fit_tries > 0 {
+            self.fit_tries = if fit_to_screen(ui.ctx()) {
+                0
+            } else {
+                self.fit_tries - 1
+            };
+        }
         let s = self.state.lock().unwrap();
         let connected = s.connected;
         let status = s.status.clone();
+        let discovered = s.discovered.clone();
+        let discovering = s.discovering;
+        let log = if connected { Vec::new() } else { s.log.clone() };
         drop(s);
 
         if !connected {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(theme::BG))
                 .show(ui, |ui| {
-                    tabs::connect::show(ui, &self.tx, &mut self.ip_input, &status);
+                    let mut stop = false;
+                    let mut new_log = Vec::new();
+                    let scan = tabs::connect::ScanView {
+                        found: discovered.as_deref(),
+                        scanning: discovering,
+                        stop: &mut stop,
+                        check_cable: !self.demo,
+                        log: &log,
+                        new_log: &mut new_log,
+                    };
+                    tabs::connect::show(ui, &self.tx, &mut self.ip_input, &status, scan);
+                    if !new_log.is_empty() {
+                        let mut s = self.state.lock().unwrap();
+                        for line in &new_log {
+                            worker::push_log(&mut s.log, line);
+                        }
+                    }
+                    if stop {
+                        // The worker is busy scanning, so this goes through the
+                        // shared state rather than the command queue.
+                        self.state.lock().unwrap().stop_scan = true;
+                    }
                 });
             return;
         }
@@ -735,5 +815,106 @@ impl DiagApp {
         if ui.add(btn).clicked() {
             self.active_tab = tab;
         }
+    }
+}
+
+/// Smallest window size, matching `with_min_inner_size` in `main`.
+const MIN_WINDOW: egui::Vec2 = egui::vec2(600.0, 500.0);
+
+/// Shrink the window to fit the screen it opened on, and move it up if its
+/// bottom is off-screen: the default size is taller than small laptop
+/// screens and virtual machine windows. Returns false while the screen
+/// size isn't known yet.
+fn fit_to_screen(ctx: &egui::Context) -> bool {
+    let (monitor, inner, outer) = ctx.input(|i| {
+        let v = i.viewport();
+        (v.monitor_size, v.inner_rect, v.outer_rect)
+    });
+    let (Some(monitor), Some(inner)) = (monitor, inner) else {
+        return false;
+    };
+    // Title bar and borders; a guess where the system doesn't say.
+    let decorations = outer.map_or(egui::vec2(0.0, 40.0), |o| o.size() - inner.size());
+    let size = fitted_size(inner.size(), monitor, decorations);
+    if size != inner.size() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    }
+    if let Some(outer) = outer {
+        if let Some(top) = fitted_top(outer.min.y, size.y + decorations.y, monitor.y) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                outer.min.x,
+                top,
+            )));
+        }
+    }
+    true
+}
+
+/// Space kept free above the window (macOS menu bar, top panels).
+const TOP_RESERVE: f32 = 32.0;
+/// Space kept free below the window (Windows taskbar, macOS dock, bottom
+/// panels).
+const BOTTOM_RESERVE: f32 = 64.0;
+/// Room left around the window: the reserves, plus a little at the sides.
+const SCREEN_MARGIN: egui::Vec2 = egui::vec2(40.0, TOP_RESERVE + BOTTOM_RESERVE);
+
+/// Where to move a window whose top edge is at `top` and that is `height`
+/// tall (with its title bar) so it stays clear of the reserved space on a
+/// `monitor_height` tall screen; `None` when it already fits. A window
+/// above the screen's top edge is on another monitor and is left alone.
+fn fitted_top(top: f32, height: f32, monitor_height: f32) -> Option<f32> {
+    if top < 0.0 || top >= monitor_height {
+        return None;
+    }
+    let max_top = (monitor_height - BOTTOM_RESERVE - height).max(0.0);
+    let new_top = top.min(max_top).max(TOP_RESERVE.min(max_top));
+    (new_top != top).then_some(new_top)
+}
+
+/// `size` shrunk to fit a `monitor` with room for the window's
+/// `decorations` and [`SCREEN_MARGIN`], but not below [`MIN_WINDOW`].
+fn fitted_size(size: egui::Vec2, monitor: egui::Vec2, decorations: egui::Vec2) -> egui::Vec2 {
+    size.min(monitor - decorations - SCREEN_MARGIN)
+        .max(MIN_WINDOW)
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn window_fits_small_screens_only() {
+        let decor = egui::vec2(0.0, 30.0);
+        // Big screen: the default size stays.
+        assert_eq!(
+            fitted_size(egui::vec2(800.0, 900.0), egui::vec2(1920.0, 1080.0), decor),
+            egui::vec2(800.0, 900.0)
+        );
+        // 768 px tall: shrunk to fit with the title bar and taskbar.
+        assert_eq!(
+            fitted_size(egui::vec2(800.0, 900.0), egui::vec2(1366.0, 768.0), decor),
+            egui::vec2(800.0, 642.0)
+        );
+        // Tiny screen: never below the minimum.
+        assert_eq!(
+            fitted_size(egui::vec2(800.0, 900.0), egui::vec2(640.0, 480.0), decor),
+            MIN_WINDOW
+        );
+    }
+
+    #[test]
+    fn window_moves_clear_of_the_taskbar() {
+        // Opened 100 px down, 672 tall on a 768 px screen: its bottom would be
+        // under the taskbar, so it moves up to the top reserve.
+        assert_eq!(fitted_top(100.0, 672.0, 768.0), Some(TOP_RESERVE));
+        // Fits already.
+        assert_eq!(fitted_top(100.0, 500.0, 1080.0), None);
+        // Under the macOS menu bar: moved down.
+        assert_eq!(fitted_top(0.0, 500.0, 1080.0), Some(TOP_RESERVE));
+        // Taller than the free space: as high as it goes.
+        assert_eq!(fitted_top(100.0, 760.0, 768.0), Some(0.0));
+        // On another monitor: left alone.
+        assert_eq!(fitted_top(-900.0, 500.0, 1080.0), None);
+        assert_eq!(fitted_top(1200.0, 500.0, 1080.0), None);
     }
 }
