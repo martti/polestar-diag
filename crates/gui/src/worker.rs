@@ -49,6 +49,9 @@ pub struct AppState {
     pub scan_progress: Option<(u32, u32)>,
     /// Live-data polling state and latest values, once live polling has started.
     pub live: Option<LiveData>,
+    /// Closes the open connection from the UI thread, so Disconnect works
+    /// even while a read is waiting on the car.
+    pub abort: Option<transport::connection::AbortHandle>,
 }
 
 /// Everything the battery tab shows.
@@ -375,8 +378,10 @@ pub fn spawn_worker(
                             Ok(unact) => match unact.activate_routing() {
                                 Ok(mut c) => {
                                     c.start_keepalive();
+                                    let abort = c.abort_handle().ok();
                                     conn = Some(c);
                                     let mut s = state.lock().unwrap();
+                                    s.abort = abort;
                                     s.connected = true;
                                     s.status = "Connected".to_string();
                                     ctx.request_repaint();
@@ -544,6 +549,7 @@ pub fn spawn_worker(
                             c.stop_keepalive();
                         }
                         let mut s = state.lock().unwrap();
+                        s.abort = None;
                         s.connected = false;
                         s.status = "Disconnected".to_string();
                         s.battery = None;
@@ -1214,5 +1220,6 @@ pub fn demo_state() -> AppState {
         did_scan_progress: None,
         scan_progress: None,
         live: None,
+        abort: None,
     }
 }

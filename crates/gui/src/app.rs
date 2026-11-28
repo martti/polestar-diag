@@ -343,6 +343,12 @@ impl eframe::App for DiagApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::ghost_button(ui, "Disconnect").clicked() {
+                            // Close the socket first: a read waiting on the car
+                            // then fails at once and the worker gets to the
+                            // Disconnect command instead of finishing the read.
+                            if let Some(ref h) = self.state.lock().unwrap().abort {
+                                h.abort();
+                            }
                             let _ = self.tx.send(Command::Disconnect);
                         }
                     });

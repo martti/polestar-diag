@@ -14,11 +14,11 @@
 //! All operations are blocking. Read/write timeouts are configurable.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::doip::{
     DiagnosticMessage, Header, Message, Payload, PayloadType, ProtocolVersion,
@@ -33,6 +33,13 @@ const TESTER_PRESENT_SID: u8 = 0x3E;
 const FUNCTIONAL_BROADCAST_ADDRESS: u16 = 0x1FFF;
 /// NRC `0x78` — request correctly received, response pending.
 const NRC_RESPONSE_PENDING: u8 = 0x78;
+/// Longest wait for the ack, and then the response, to one request. Other
+/// traffic (the keepalive's acks every 2 s) doesn't extend it, so a silent
+/// ECU can't keep a read waiting forever.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest wait after a responsePending (`0x78`); each one restarts it
+/// (ISO 14229-2 P2* is 5 s).
+const PENDING_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for the TCP handshake before giving up. Link-local
 /// connects are near-instant when reachable, so a short timeout fails fast
 /// on a wrong IP / unreachable adapter instead of hanging ~75s.
@@ -97,6 +104,17 @@ impl Drop for Keepalive {
     }
 }
 
+/// Closes a [`Connection`] from another thread: any read or write in
+/// progress, and every later one, fails immediately.
+pub struct AbortHandle(TcpStream);
+
+impl AbortHandle {
+    /// Shut the connection down in both directions.
+    pub fn abort(&self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
 /// An open, routing-activated DoIP connection to a vehicle.
 pub struct Connection {
     stream: TcpStream,
@@ -127,6 +145,12 @@ impl Connection {
         let bytes = msg.encode();
         self.stream.write_all(&bytes)?;
         Ok(())
+    }
+
+    /// A handle that can close this connection from another thread, so a
+    /// read blocked on the car fails at once (used by the GUI's Disconnect).
+    pub fn abort_handle(&self) -> Result<AbortHandle> {
+        Ok(AbortHandle(self.stream.try_clone()?))
     }
 
     /// Send TesterPresent broadcast to the functional address `0x1FFF`
@@ -163,7 +187,11 @@ impl DiagnosticTransport for Connection {
         self.send_raw(&msg)?;
         // Consume the 0x8002 ack from the target before returning.
         // The ECU should ack a diagnostic message quickly (typically <100ms).
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
         loop {
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout("no ack from the ECU"));
+            }
             let response = self.recv_raw()?;
             match response.payload {
                 Payload::DiagnosticMessageAck(ack) => {
@@ -190,7 +218,11 @@ impl DiagnosticTransport for Connection {
     }
 
     fn recv(&mut self) -> Result<(u16, Vec<u8>)> {
+        let mut deadline = Instant::now() + RESPONSE_TIMEOUT;
         loop {
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout("no response from the ECU"));
+            }
             let response = self.recv_raw()?;
             match response.payload {
                 Payload::DiagnosticMessage(diag) => {
@@ -201,6 +233,7 @@ impl DiagnosticTransport for Connection {
                     // Check for responsePending (NRC 0x78).
                     if is_response_pending(&diag.user_data) {
                         // Keep waiting for the real response.
+                        deadline = Instant::now() + PENDING_TIMEOUT;
                         continue;
                     }
                     return Ok((diag.source_address, diag.user_data));
@@ -293,6 +326,66 @@ pub fn diagnostic_message(source: u16, target: u16, uds: Vec<u8>) -> Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    /// A connected pair: our `Connection` and the "gateway" end.
+    fn pair() -> (Connection, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let conn = Connection {
+            stream: client,
+            tester_address: 0x0E80,
+            entity_address: 0x1001,
+            keepalive: None,
+        };
+        (conn, server)
+    }
+
+    /// Ack for a functional TesterPresent, as the keepalive gets every 2 s.
+    fn stray_ack() -> Vec<u8> {
+        let mut payload = vec![0x1F, 0xFF, 0x0E, 0x80, 0x00];
+        let mut msg = vec![0x02, 0xFD, 0x80, 0x02, 0, 0, 0, payload.len() as u8];
+        msg.append(&mut payload);
+        msg
+    }
+
+    #[test]
+    fn stray_acks_do_not_keep_a_read_waiting_forever() {
+        let (mut conn, mut gw) = pair();
+        let feeder = thread::spawn(move || {
+            // Faster than the 2 s socket timeout, for longer than RESPONSE_TIMEOUT.
+            for _ in 0..12 {
+                if gw.write_all(&stray_ack()).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let started = Instant::now();
+        let r = conn.recv();
+        assert!(matches!(r, Err(Error::Timeout(_))), "{r:?}");
+        assert!(started.elapsed() < RESPONSE_TIMEOUT + Duration::from_secs(1));
+        drop(conn);
+        feeder.join().unwrap();
+    }
+
+    #[test]
+    fn abort_handle_unblocks_a_waiting_read() {
+        let (mut conn, _gw) = pair();
+        let handle = conn.abort_handle().unwrap();
+        let aborter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            handle.abort();
+        });
+        let started = Instant::now();
+        assert!(conn.recv().is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        aborter.join().unwrap();
+    }
     use crate::doip::fixtures::DIAGNOSTIC_MESSAGE_READ_VIN;
 
     #[test]
