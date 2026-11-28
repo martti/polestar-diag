@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cma::probe::probe_each;
-use transport::connection::Connection;
+use transport::connection::{AbortHandle, Connection};
 use transport::discovery::{find_doip_interface, probe};
 use transport::uds::{read_data_by_identifier, read_dtc_by_status_mask};
 
@@ -617,6 +617,9 @@ pub struct DiagClient {
     /// Progress of the running read. A separate lock from `inner`, so the app
     /// can read it while a read holds the session.
     progress: Tracker,
+    /// Closes the live connection without the session lock, so
+    /// [`DiagClient::disconnect`] can stop a read that is waiting on the car.
+    abort: Mutex<Option<AbortHandle>>,
 }
 
 /// Shared progress slot: written by a read, read by [`DiagClient::progress`].
@@ -743,6 +746,7 @@ impl DiagClient {
         Arc::new(Self {
             inner: Mutex::new(Session::Disconnected),
             progress: Tracker::default(),
+            abort: Mutex::new(None),
         })
     }
 
@@ -765,8 +769,10 @@ impl DiagClient {
             .and_then(|c| c.activate_routing())
             .map_err(|e| DiagError::Transport { msg: e.to_string() })?;
         conn.start_keepalive();
+        let abort = conn.abort_handle().ok();
 
         *self.inner.lock().unwrap() = Session::Live(conn);
+        *self.abort.lock().unwrap() = abort;
         Ok(())
     }
 
@@ -776,7 +782,13 @@ impl DiagClient {
     }
 
     /// Close the session, stopping the keepalive and dropping the socket.
+    ///
+    /// Safe to call while a read is running: the socket is closed first, so
+    /// the read fails at once and releases the session instead of finishing.
     pub fn disconnect(&self) {
+        if let Some(h) = self.abort.lock().unwrap().take() {
+            h.abort();
+        }
         let mut guard = self.inner.lock().unwrap();
         if let Session::Live(ref mut c) = *guard {
             c.stop_keepalive();
@@ -929,6 +941,7 @@ impl DiagClient {
                 if read.aborted.is_some() {
                     conn.stop_keepalive();
                     *guard = Session::Disconnected;
+                    self.abort.lock().unwrap().take();
                 }
                 Ok(result)
             }
@@ -2119,6 +2132,49 @@ mod tests {
         ));
         assert!(matches!(c.read_live(vec![0]), Err(DiagError::NotConnected)));
         assert!(matches!(c.read_software(), Err(DiagError::NotConnected)));
+    }
+
+    #[test]
+    fn disconnect_stops_a_read_waiting_on_a_silent_car() {
+        // A fake gateway on 127.0.0.1 grants routing activation, then never
+        // answers. Without the abort a full battery read would wait out every
+        // request; Disconnect has to end it at once.
+        use std::io::{Read, Write};
+        use std::time::Instant;
+        let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", transport::DOIP_PORT)) else {
+            eprintln!("DoIP port busy; skipping");
+            return;
+        };
+        let gateway = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 19];
+            s.read_exact(&mut req).unwrap();
+            s.write_all(&[
+                0x02, 0xFD, 0x00, 0x06, 0x00, 0x00, 0x00, 0x09, 0x0E, 0x80, 0x10, 0x21, 0x10, 0x00,
+                0x00, 0x00, 0x00,
+            ])
+            .unwrap();
+            // Swallow requests silently until the client closes.
+            let mut buf = [0u8; 512];
+            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        let c = DiagClient::new();
+        c.connect("127.0.0.1".into()).unwrap();
+        let reader = {
+            let c = c.clone();
+            std::thread::spawn(move || c.battery_report())
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        c.disconnect();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!c.is_connected());
+        reader.join().unwrap().unwrap();
+        gateway.join().unwrap();
     }
 
     #[test]
