@@ -1,0 +1,13 @@
+code: U105E00
+category: U
+default_ecu: VGM
+title: null
+description: null
+sources: []
+seen_on:
+  - vin_redacted: "LPSVSE..."
+    date: "2026-05-17"
+    notes: |
+      Pending status (0x68) on captured Polestar 2 P6 E400V6 2022.
+      VGM = Vehicle Gateway Module. U-prefix indicates network/comms.
+license: "CC-BY-SA-4.0"

@@ -3,9 +3,16 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cma::decode::{self, DtcExtended, DtcSnapshot, PackCellVoltages, TemperatureHistogram, QuiescentHistogram};
+use cma::decode::GpsFix;
+use cma::decode::{
+    self, CellLayout, CellSeries, CellStats, DtcExtended, DtcSnapshot, PackCellVoltages,
+    PackModuleTemps, QuiescentHistogram, TemperatureHistogram,
+};
+use cma::gnss::GnssStatus;
+use cma::ident::EcuSoftware;
 use cma::lookup::{resolve, ResolvedDtc};
 use cma::probe::{probe_each, EcuProbeResult};
+use cma::trip::{read_dim_clock, read_trip_computer, DimClock, TripComputer};
 use transport::connection::Connection;
 use transport::discovery;
 use transport::uds::{
@@ -16,104 +23,212 @@ const BECM: u16 = 0x1635;
 const CEM: u16 = 0x1A01;
 const DIM: u16 = 0x1801;
 
+/// State shared between the UI thread and the background worker.
+///
+/// The worker writes results here behind a mutex; the UI reads it every frame.
 #[derive(Default)]
 pub struct AppState {
+    /// One-line status message shown in the status bar.
     pub status: String,
+    /// True while a DoIP connection to the car is open.
     pub connected: bool,
+    /// VIN from the DoIP vehicle announcement seen during discovery, if any.
     pub vin: Option<String>,
 
+    /// Result of the last battery read, if one has completed.
     pub battery: Option<BatteryData>,
+    /// Result of the last vehicle-info read, if one has completed.
     pub vehicle: Option<VehicleData>,
+    /// Result of the last DTC scan, if one has completed.
     pub dtcs: Option<DtcData>,
+    /// Result of the last DID sweep, if one has completed.
     pub did_scan: Option<DidScanData>,
+    /// Progress of a running DID sweep as `(done, total)` DIDs; `None` when idle.
     pub did_scan_progress: Option<(u32, u32)>,
+    /// Progress of a running battery, vehicle or DTC read as `(done, total)` steps; `None` when idle.
     pub scan_progress: Option<(u32, u32)>,
+    /// Live-data polling state and latest values, once live polling has started.
     pub live: Option<LiveData>,
 }
 
-/// Per-module temperature readings (4 NTC sensors per module).
-#[derive(Debug, Clone)]
-pub struct ModuleTemps {
-    pub temps: Vec<[f32; 4]>,
-}
-
+/// Everything the battery tab shows.
 pub struct BatteryData {
+    /// HV battery state of health, percent (BECM 0x496D).
     pub soh: Option<f32>,
+    /// HV battery state of charge, percent (BECM 0x4A89).
     pub soc: Option<f32>,
+    /// HV pack voltage, volts (BECM 0x4803).
     pub pack_voltage: Option<f32>,
+    /// HV pack current, amps, signed (BECM 0x4802).
     pub pack_current: Option<f32>,
+    /// Highest cell voltage, mV.
     pub cell_max_mv: Option<u16>,
+    /// Lowest cell voltage, mV.
     pub cell_min_mv: Option<u16>,
+    /// Mean cell voltage, mV.
     pub cell_avg_mv: Option<u16>,
+    /// Spread between highest and lowest cell voltage, mV.
     pub cell_delta_mv: Option<u16>,
+    /// Highest module temperature sensor reading, °C.
     pub temp_max_c: Option<i8>,
+    /// Lowest module temperature sensor reading, °C.
     pub temp_min_c: Option<i8>,
+    /// Mean of the module temperature sensor readings, °C.
     pub temp_avg_c: Option<i8>,
+    /// Remaining pack energy, kWh. Not read yet (always `None` from the car).
     pub capacity_remaining_kwh: Option<f32>,
+    /// Total usable pack energy, kWh. Not read yet (always `None` from the car).
     pub capacity_total_kwh: Option<f32>,
-    pub charge_count: Option<u32>,
-    pub dc_charge_count: Option<u16>,
+    /// Lifetime AC/DC charging sessions and totals (OBC).
+    pub charge: Option<cma::charging::ChargeStats>,
+    /// Battery coolant inlet temperature, °C (BECM 0x4804).
     pub coolant_in_c: Option<i8>,
+    /// Battery coolant outlet temperature, °C (BECM 0x4990).
     pub coolant_out_c: Option<i8>,
+    /// Number of battery modules in the cell-voltage read.
     pub module_count: Option<u8>,
+    /// Cells per module; set only when the 108-cell layout is verified.
     pub cells_per_module: Option<u8>,
-    pub module_temps: Option<ModuleTemps>,
+    /// All module temperature sensor readings, if any were read.
+    pub module_temps: Option<PackModuleTemps>,
+    /// Per-cell series (0.1 mV voltages, SoH, capacity), already checked
+    /// against each other; empty if they disagreed.
+    pub cells: CellSeries,
+    /// The pack layout the cell data describes.
+    pub cell_layout: CellLayout,
+    /// 12V battery state of charge, percent (CEM 0x4028).
     pub aux_charge: Option<f32>,
+    /// 12V quiescent (sleep) current average, mA (CEM 0x4025).
     pub quiescent_ma: Option<f32>,
+    /// Per-module cell voltages, if any module answered.
     pub pack: Option<PackCellVoltages>,
+    /// Lifetime HV battery temperature histogram (CEM 0x414B).
     pub temp_hist: Option<TemperatureHistogram>,
+    /// 12V quiescent current histogram (CEM 0x40D7).
     pub quiescent_hist: Option<QuiescentHistogram>,
+    /// HV pack temperature, °C (first value of BECM 0x4980).
     pub pack_temp_c: Option<f32>,
 }
 
+/// Everything the vehicle tab shows.
 pub struct VehicleData {
+    /// VIN read from CEM 0xF190.
     pub vin: Option<String>,
-    pub factory_lines: Vec<String>,
+    /// Factory build record (CEM 0xF114), labelled.
+    pub factory_fields: Vec<cma::decode::LabelledFactoryField>,
+    /// Raw key/usage-mode byte from CEM 0xDD0A (mapping only partly known).
     pub key_pos: Option<u8>,
+    /// CEM uptime counter, seconds (CEM 0xDD00).
     pub uptime_secs: Option<f32>,
+    /// Odometer, km (DIM 0xDD01).
     pub odometer_km: Option<u32>,
+    /// Odometer copies held by other ECUs as `(ECU name, km)`.
     pub tamper: Vec<(String, u32)>,
+    /// Configured service interval, km (DIM 0xDCC5).
     pub service_interval_km: Option<u32>,
+    /// Configured service interval, days (DIM 0xDCC6).
     pub service_interval_days: Option<u32>,
+    /// Configured service interval, motor hours (DIM 0xDCC7).
     pub service_interval_hours: Option<u32>,
+    /// Kilometres since the last service (DIM 0xD906).
     pub service_since_km: Option<u32>,
+    /// Days since the last service (DIM 0xD906).
     pub service_since_days: Option<u32>,
+    /// Motor hours since the last service (DIM 0xD906).
     pub service_since_hours: Option<u16>,
+    /// Kilometre counter used toward the next service (DIM 0xD903).
     pub service_used_km: Option<u16>,
+    /// Day counter used toward the next service (DIM 0xD903).
     pub service_used_days: Option<u16>,
+    /// Motor-hour counter used toward the next service (DIM 0xD903).
     pub service_used_hours: Option<u16>,
+    /// Trip computer values; `None` if nothing was read.
+    pub trip: Option<TripComputer>,
+    /// The car's clock (DIM).
+    pub clock: Option<DimClock>,
+    /// Part numbers and version strings for every ECU that answered.
+    pub software: Vec<EcuSoftware>,
+    /// GNSS status from the TCAM NMEA buffer (0xFD44).
+    pub gnss: Option<GnssStatus>,
+    /// Position from the TCAM (0xFD45). Location data.
+    pub position: Option<GpsFix>,
+    /// Learned consumption per 5 km/h speed band (VCU1).
+    pub learned: Option<cma::consumption::LearnedConsumption>,
+    /// Recorded usage of the drive units (lifetime histograms).
+    pub drive_usage: Vec<cma::drive_usage::DriveUnitUsage>,
+    /// Odometer copies from every ECU (0xDD01).
+    pub odometer_check: Option<cma::odometer::OdometerCheck>,
+    /// Factory option list (CEM 0xC010).
+    pub build_options: Option<cma::build_options::BuildOptions>,
+    /// Infotainment unit identity and update history.
+    pub ihu: Option<cma::ihu::IhuInfo>,
+    /// Telematics connectivity, identifiers and network details.
+    pub tcam: Option<cma::tcam::TcamStatus>,
 }
 
+/// One DTC found by a scan, with whatever detail could be read for it.
 pub struct DtcDetail {
+    /// The DTC with its ECU, code, status and resolved description.
     pub resolved: ResolvedDtc,
-    pub ecu_address: u16,
+    /// Decoded snapshot (freeze-frame) record, if read.
     pub snapshot: Option<DtcSnapshot>,
+    /// Decoded extended-data record, if read.
     pub extended: Option<DtcExtended>,
     /// Raw snapshot bytes — large snapshots (like VCU1's battery dump)
     /// are preserved for detailed rendering.
     pub snapshot_raw: Option<Vec<u8>>,
 }
 
+/// Result of a DTC scan across all ECUs.
 pub struct DtcData {
+    /// Which ECUs were probed and whether each answered.
     pub probe_results: Vec<EcuProbeResult>,
+    /// Every DTC found, with its detail.
     pub dtcs: Vec<DtcDetail>,
     /// Current CEM uptime in seconds, used to compute DTC ages.
     pub cem_uptime_secs: Option<f32>,
 }
 
+/// Result of a DID sweep on one ECU.
 pub struct DidScanData {
+    /// Short name of the swept ECU (or its hex address if unknown).
     pub ecu_name: String,
+    /// Every DID that answered, with its raw response bytes.
     pub hits: Vec<(u16, Vec<u8>)>,
 }
 
+/// A request from the UI to the background worker.
 pub enum Command {
-    Connect { ip: Option<String> },
+    /// Connect to the car over DoIP.
+    Connect {
+        /// Car IP address as typed; `None` finds the car by DoIP discovery.
+        ip: Option<String>,
+    },
+    /// Read the battery tab data.
     ReadBattery,
+    /// Read the vehicle tab data.
     ReadVehicle,
+    /// Guarded one-at-a-time software-version read (needs vehicle info read).
+    ReadSoftware,
+    /// Probe all ECUs and read their DTCs.
     ScanDtcs,
-    SweepDids { ecu: u16, start: u16, end: u16 },
-    StartLive { selected: Vec<usize> },
+    /// Try every DID in `start..=end` on one ECU and keep the ones that answer.
+    SweepDids {
+        /// DoIP address of the ECU to sweep.
+        ecu: u16,
+        /// First DID to try.
+        start: u16,
+        /// Last DID to try (inclusive).
+        end: u16,
+    },
+    /// Start polling the given live values.
+    StartLive {
+        /// Indices into `LIVE_PIDS` of the values to poll.
+        selected: Vec<usize>,
+    },
+    /// Stop live polling.
     StopLive,
+    /// Close the connection to the car.
     Disconnect,
 }
 
@@ -122,24 +237,37 @@ pub enum Command {
 // The live PID catalogue, decoders, and presets now live in `cma::live` so
 // the FFI / native apps can share them. Re-exported here for the egui tabs.
 pub use cma::live::{
-    preset_all, preset_battery, preset_drivetrain, preset_thermal, LivePid, LIVE_PIDS,
+    preset_all, preset_battery, preset_charging, preset_drivetrain, preset_heating, preset_thermal,
+    LIVE_PIDS,
 };
 
+/// Latest, lowest and highest value seen for one live PID since polling started.
 #[derive(Clone)]
 pub struct LiveValue {
+    /// Most recent decoded value.
     pub current: f64,
+    /// Lowest value seen.
     pub min: f64,
+    /// Highest value seen.
     pub max: f64,
 }
 
+/// Live polling state shown on the live tab.
 pub struct LiveData {
+    /// Values keyed by index into `LIVE_PIDS`.
     pub values: std::collections::HashMap<usize, LiveValue>,
+    /// Polling rate, full read cycles per second.
     pub rate_hz: f32,
+    /// True while polling is active.
     pub running: bool,
+    /// Read cycles completed since polling started.
     pub cycle_count: u64,
 }
 
-
+/// Start the background worker thread.
+///
+/// The worker owns the car connection, runs each `Command` received on `rx`,
+/// writes results into `state`, and asks `ctx` to repaint after updates.
 pub fn spawn_worker(
     state: Arc<Mutex<AppState>>,
     rx: Receiver<Command>,
@@ -149,6 +277,9 @@ pub fn spawn_worker(
         let mut conn: Option<Connection> = None;
         let mut live_active = false;
         let mut live_selected: Vec<usize> = Vec::new();
+        // Batched reads for the live view: several DIDs per request, all
+        // ECUs at once (5.4x faster in the 2026-11-21 speed test).
+        let mut live_reader: Option<cma::fastread::BatchReader> = None;
         let mut live_start = std::time::Instant::now();
         let mut live_cycles = 0u64;
 
@@ -167,229 +298,300 @@ pub fn spawn_worker(
             };
 
             if let Some(cmd) = cmd {
-            if live_active && !matches!(cmd, Command::StopLive | Command::StartLive { .. }) {
-                live_active = false;
-                let mut s = state.lock().unwrap();
-                if let Some(ref mut live) = s.live {
-                    live.running = false;
-                }
-            }
-            match cmd {
-                Command::Connect { ip } => {
-                    set_status(&state, &ctx, "Discovering...");
-                    let car_ip = match ip {
-                        Some(s) => match s.parse::<IpAddr>() {
-                            Ok(a) => a,
-                            Err(e) => {
-                                set_status(&state, &ctx, &format!("Bad IP: {}", e));
-                                continue;
-                            }
-                        },
-                        None => {
-                            let bind = discovery::find_doip_interface()
-                                .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                            // On macOS the first discovery trips the Local Network
-                            // permission prompt, and the broadcast fails until the
-                            // user clicks Allow. There's no API to await that grant,
-                            // so retry within a window instead of erroring out
-                            // immediately — once permission lands a retry succeeds.
-                            let deadline = Instant::now() + Duration::from_secs(60);
-                            let mut found: Option<(IpAddr, Option<String>)> = None;
-                            loop {
-                                match discovery::probe(bind, Duration::from_secs(3)) {
-                                    Ok(v) if !v.is_empty() => {
-                                        found = Some((
-                                            v[0].ip,
-                                            v[0].vin_str().map(|s| s.to_string()),
-                                        ));
-                                        break;
-                                    }
-                                    Ok(_) => set_status(
-                                        &state,
-                                        &ctx,
-                                        "Discovering… (allow Local Network access if prompted)",
-                                    ),
-                                    Err(_) => set_status(
-                                        &state,
-                                        &ctx,
-                                        "Waiting for Local Network permission…",
-                                    ),
-                                }
-                                if Instant::now() >= deadline {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(500));
-                            }
-                            match found {
-                                Some((ip, vin)) => {
-                                    if let Some(vin) = vin {
-                                        state.lock().unwrap().vin = Some(vin);
-                                    }
-                                    ip
-                                }
-                                None => {
-                                    set_status(
-                                        &state,
-                                        &ctx,
-                                        "No vehicle found (check cable and Local Network permission)",
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-
-                    set_status(&state, &ctx, &format!("Connecting to {}...", car_ip));
-                    match Connection::open(car_ip) {
-                        Ok(unact) => match unact.activate_routing() {
-                            Ok(mut c) => {
-                                c.start_keepalive();
-                                conn = Some(c);
-                                let mut s = state.lock().unwrap();
-                                s.connected = true;
-                                s.status = "Connected".to_string();
-                                ctx.request_repaint();
-                            }
-                            Err(e) => set_status(&state, &ctx, &format!("Routing: {}", e)),
-                        },
-                        Err(e) => set_status(&state, &ctx, &format!("TCP: {}", e)),
-                    }
-                }
-
-                Command::ReadBattery => {
-                    if let Some(ref mut c) = conn {
-                        set_status(&state, &ctx, "Reading battery...");
-                        let data = read_battery(c, &state, &ctx);
-                        let mut s = state.lock().unwrap();
-                        s.battery = Some(data);
-                        s.scan_progress = None;
-                        s.status = "Battery data loaded".to_string();
-                        ctx.request_repaint();
-                    }
-                }
-
-                Command::ReadVehicle => {
-                    if let Some(ref mut c) = conn {
-                        set_status(&state, &ctx, "Reading vehicle info...");
-                        let data = read_vehicle(c);
-                        let mut s = state.lock().unwrap();
-                        s.vehicle = Some(data);
-                        s.status = "Vehicle info loaded".to_string();
-                        ctx.request_repaint();
-                    }
-                }
-
-                Command::ScanDtcs => {
-                    if let Some(ref mut c) = conn {
-                        set_status(&state, &ctx, "Scanning DTCs...");
-                        let data = scan_dtcs(c, &state, &ctx);
-                        let mut s = state.lock().unwrap();
-                        s.dtcs = Some(data);
-                        s.scan_progress = None;
-                        s.status = "DTC scan complete".to_string();
-                        ctx.request_repaint();
-                    }
-                }
-
-                Command::SweepDids { ecu, start, end } => {
-                    if let Some(ref mut c) = conn {
-                        let ecu_name = cma::lookup_ecu(ecu)
-                            .map_or_else(
-                                || format!("0x{:04X}", ecu),
-                                |e| e.short_name.to_string(),
-                            );
-                        set_status(&state, &ctx, &format!("Scanning DIDs on {}...", ecu_name));
-                        let range = (end as u32) - (start as u32) + 1;
-                        let mut hits = Vec::new();
-                        for did in start..=end {
-                            let progress = (did as u32 - start as u32, range);
-                            state.lock().unwrap().did_scan_progress = Some(progress);
-                            ctx.request_repaint();
-
-                            match read_data_by_identifier(c, ecu, did) {
-                                Ok(data) => hits.push((did, data)),
-                                Err(_) => {}
-                            }
-                        }
-                        let mut s = state.lock().unwrap();
-                        s.did_scan = Some(DidScanData {
-                            ecu_name: ecu_name.clone(),
-                            hits,
-                        });
-                        s.did_scan_progress = None;
-                        s.status = format!("DID scan complete on {}", ecu_name);
-                        ctx.request_repaint();
-                    }
-                }
-
-                Command::StartLive { selected } => {
-                    if conn.is_some() {
-                        live_active = true;
-                        live_selected = selected;
-                        live_start = std::time::Instant::now();
-                        live_cycles = 0;
-                        let mut s = state.lock().unwrap();
-                        s.live = Some(LiveData {
-                            values: std::collections::HashMap::new(),
-                            rate_hz: 0.0,
-                            running: true,
-                            cycle_count: 0,
-                        });
-                        s.status = "Live polling active".to_string();
-                        ctx.request_repaint();
-                    }
-                }
-
-                Command::StopLive => {
+                if live_active && !matches!(cmd, Command::StopLive | Command::StartLive { .. }) {
                     live_active = false;
                     let mut s = state.lock().unwrap();
                     if let Some(ref mut live) = s.live {
                         live.running = false;
                     }
-                    s.status = "Live polling stopped".to_string();
-                    ctx.request_repaint();
                 }
+                match cmd {
+                    Command::Connect { ip } => {
+                        set_status(&state, &ctx, "Discovering...");
+                        let car_ip = match ip {
+                            Some(s) => match s.parse::<IpAddr>() {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    set_status(&state, &ctx, &format!("Bad IP: {}", e));
+                                    continue;
+                                }
+                            },
+                            None => {
+                                let bind = discovery::find_doip_interface()
+                                    .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                                // On macOS the first discovery trips the Local Network
+                                // permission prompt, and the broadcast fails until the
+                                // user clicks Allow. There's no API to await that grant,
+                                // so retry within a window instead of erroring out
+                                // immediately — once permission lands a retry succeeds.
+                                let deadline = Instant::now() + Duration::from_secs(60);
+                                let mut found: Option<(IpAddr, Option<String>)> = None;
+                                loop {
+                                    match discovery::probe(bind, Duration::from_secs(3)) {
+                                        Ok(v) if !v.is_empty() => {
+                                            found = Some((
+                                                v[0].ip,
+                                                v[0].vin_str().map(|s| s.to_string()),
+                                            ));
+                                            break;
+                                        }
+                                        Ok(_) => set_status(
+                                            &state,
+                                            &ctx,
+                                            "Discovering… (allow Local Network access if prompted)",
+                                        ),
+                                        Err(_) => set_status(
+                                            &state,
+                                            &ctx,
+                                            "Waiting for Local Network permission…",
+                                        ),
+                                    }
+                                    if Instant::now() >= deadline {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(500));
+                                }
+                                match found {
+                                    Some((ip, vin)) => {
+                                        if let Some(vin) = vin {
+                                            state.lock().unwrap().vin = Some(vin);
+                                        }
+                                        ip
+                                    }
+                                    None => {
+                                        set_status(
+                                        &state,
+                                        &ctx,
+                                        "No vehicle found (check cable and Local Network permission)",
+                                    );
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
 
-                Command::Disconnect => {
-                    live_active = false;
-                    if let Some(mut c) = conn.take() {
-                        c.stop_keepalive();
+                        set_status(&state, &ctx, &format!("Connecting to {}...", car_ip));
+                        match Connection::open(car_ip) {
+                            Ok(unact) => match unact.activate_routing() {
+                                Ok(mut c) => {
+                                    c.start_keepalive();
+                                    conn = Some(c);
+                                    let mut s = state.lock().unwrap();
+                                    s.connected = true;
+                                    s.status = "Connected".to_string();
+                                    ctx.request_repaint();
+                                }
+                                Err(e) => set_status(&state, &ctx, &format!("Routing: {}", e)),
+                            },
+                            Err(e) => set_status(&state, &ctx, &format!("TCP: {}", e)),
+                        }
                     }
-                    let mut s = state.lock().unwrap();
-                    s.connected = false;
-                    s.status = "Disconnected".to_string();
-                    s.battery = None;
-                    s.vehicle = None;
-                    s.dtcs = None;
-                    s.did_scan = None;
-                    s.live = None;
-                    ctx.request_repaint();
+
+                    Command::ReadBattery => {
+                        if let Some(ref mut c) = conn {
+                            set_status(&state, &ctx, "Reading battery...");
+                            let data = read_battery(c, &state, &ctx);
+                            let mut s = state.lock().unwrap();
+                            s.battery = Some(data);
+                            s.scan_progress = None;
+                            s.status = "Battery data loaded".to_string();
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    Command::ReadSoftware => {
+                        if state.lock().unwrap().vehicle.is_none() {
+                            set_status(&state, &ctx, "Read vehicle info first");
+                            continue;
+                        }
+                        if let Some(ref mut c) = conn {
+                            set_status(&state, &ctx, "Finding ECUs (one at a time)...");
+                            let addresses = cma::probe::present_addresses(c);
+                            let guarded = cma::ident::read_software_guarded(
+                                c,
+                                &addresses,
+                                |done, total, ecu| {
+                                    let name = cma::ecu::lookup(ecu).map_or("?", |e| e.short_name);
+                                    let mut s = state.lock().unwrap();
+                                    s.scan_progress = Some((done as u32, total as u32));
+                                    s.status = format!(
+                                        "Reading software versions: {name} ({}/{total})…",
+                                        done + 1
+                                    );
+                                    drop(s);
+                                    ctx.request_repaint();
+                                },
+                            );
+                            let aborted = guarded.aborted.clone();
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.scan_progress = None;
+                                if let Some(ref mut v) = s.vehicle {
+                                    v.software = guarded.software;
+                                }
+                                s.status = match &aborted {
+                                None => format!("Software versions read from {} ECUs", guarded.ecus_done),
+                                Some(why) => format!(
+                                    "STOPPED after {} of {} ECUs: {why}. Disconnected so nothing more is sent; check the car.",
+                                    guarded.ecus_done,
+                                    addresses.len()
+                                ),
+                            };
+                            }
+                            // After a stop, drop the connection (and its keepalive)
+                            // so the car gets no further requests at all.
+                            if aborted.is_some() {
+                                live_active = false;
+                                if let Some(mut c) = conn.take() {
+                                    c.stop_keepalive();
+                                }
+                                state.lock().unwrap().connected = false;
+                            }
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    Command::ReadVehicle => {
+                        if let Some(ref mut c) = conn {
+                            set_status(&state, &ctx, "Reading vehicle info...");
+                            let (data, timing) = read_vehicle(c, &state, &ctx);
+                            let mut s = state.lock().unwrap();
+                            s.vehicle = Some(data);
+                            s.scan_progress = None;
+                            s.status = format!("Vehicle info loaded {timing}");
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    Command::ScanDtcs => {
+                        if let Some(ref mut c) = conn {
+                            set_status(&state, &ctx, "Scanning DTCs...");
+                            let data = scan_dtcs(c, &state, &ctx);
+                            let mut s = state.lock().unwrap();
+                            s.dtcs = Some(data);
+                            s.scan_progress = None;
+                            s.status = "DTC scan complete".to_string();
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    Command::SweepDids { ecu, start, end } => {
+                        if let Some(ref mut c) = conn {
+                            let ecu_name = cma::lookup_ecu(ecu).map_or_else(
+                                || format!("0x{:04X}", ecu),
+                                |e| e.short_name.to_string(),
+                            );
+                            set_status(&state, &ctx, &format!("Scanning DIDs on {}...", ecu_name));
+                            let range = (end as u32) - (start as u32) + 1;
+                            let mut hits = Vec::new();
+                            for did in start..=end {
+                                let progress = (did as u32 - start as u32, range);
+                                state.lock().unwrap().did_scan_progress = Some(progress);
+                                ctx.request_repaint();
+
+                                if let Ok(data) = read_data_by_identifier(c, ecu, did) {
+                                    hits.push((did, data))
+                                }
+                            }
+                            let mut s = state.lock().unwrap();
+                            s.did_scan = Some(DidScanData {
+                                ecu_name: ecu_name.clone(),
+                                hits,
+                            });
+                            s.did_scan_progress = None;
+                            s.status = format!("DID scan complete on {}", ecu_name);
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    Command::StartLive { selected } => {
+                        if conn.is_some() {
+                            live_active = true;
+                            live_reader = Some(cma::fastread::BatchReader::new(
+                                selected
+                                    .iter()
+                                    .filter_map(|&i| LIVE_PIDS.get(i))
+                                    .map(|p| (p.ecu, p.did)),
+                            ));
+                            live_selected = selected;
+                            live_start = std::time::Instant::now();
+                            live_cycles = 0;
+                            let mut s = state.lock().unwrap();
+                            s.live = Some(LiveData {
+                                values: std::collections::HashMap::new(),
+                                rate_hz: 0.0,
+                                running: true,
+                                cycle_count: 0,
+                            });
+                            s.status = "Live polling active".to_string();
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    Command::StopLive => {
+                        live_active = false;
+                        let mut s = state.lock().unwrap();
+                        if let Some(ref mut live) = s.live {
+                            live.running = false;
+                        }
+                        s.status = "Live polling stopped".to_string();
+                        ctx.request_repaint();
+                    }
+
+                    Command::Disconnect => {
+                        live_active = false;
+                        if let Some(mut c) = conn.take() {
+                            c.stop_keepalive();
+                        }
+                        let mut s = state.lock().unwrap();
+                        s.connected = false;
+                        s.status = "Disconnected".to_string();
+                        s.battery = None;
+                        s.vehicle = None;
+                        s.dtcs = None;
+                        s.did_scan = None;
+                        s.live = None;
+                        ctx.request_repaint();
+                    }
                 }
-            }
             } // end if let Some(cmd)
 
             // Live polling cycle
             if live_active {
-                if let Some(ref mut c) = conn {
+                if let (Some(c), Some(reader)) = (conn.as_mut(), live_reader.as_mut()) {
+                    let values = reader.read(c);
                     for &pid_idx in &live_selected {
-                        if pid_idx >= LIVE_PIDS.len() { continue; }
+                        if pid_idx >= LIVE_PIDS.len() {
+                            continue;
+                        }
                         let pid = &LIVE_PIDS[pid_idx];
-                        if let Ok(data) = read_data_by_identifier(c, pid.ecu, pid.did) {
-                            if let Some(v) = (pid.decode)(&data) {
+                        if let Some(data) = values.get(&(pid.ecu, pid.did)) {
+                            if let Some(v) = (pid.decode)(data) {
                                 let mut s = state.lock().unwrap();
                                 if let Some(ref mut live) = s.live {
-                                    let entry = live.values.entry(pid_idx)
-                                        .or_insert(LiveValue { current: v, min: v, max: v });
+                                    let entry = live.values.entry(pid_idx).or_insert(LiveValue {
+                                        current: v,
+                                        min: v,
+                                        max: v,
+                                    });
                                     entry.current = v;
-                                    if v < entry.min { entry.min = v; }
-                                    if v > entry.max { entry.max = v; }
+                                    if v < entry.min {
+                                        entry.min = v;
+                                    }
+                                    if v > entry.max {
+                                        entry.max = v;
+                                    }
                                 }
                             }
                         }
                     }
                     live_cycles += 1;
                     let elapsed = live_start.elapsed().as_secs_f32();
-                    let rate = if elapsed > 0.1 { live_cycles as f32 / elapsed } else { 0.0 };
+                    let rate = if elapsed > 0.1 {
+                        live_cycles as f32 / elapsed
+                    } else {
+                        0.0
+                    };
                     let mut s = state.lock().unwrap();
                     if let Some(ref mut live) = s.live {
                         live.rate_hz = rate;
@@ -412,7 +614,11 @@ fn set_status(state: &Arc<Mutex<AppState>>, ctx: &egui::Context, msg: &str) {
     ctx.request_repaint();
 }
 
-fn read_battery(conn: &mut Connection, state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> BatteryData {
+fn read_battery(
+    conn: &mut Connection,
+    state: &Arc<Mutex<AppState>>,
+    ctx: &egui::Context,
+) -> BatteryData {
     let total = 37u32; // approximate step count
     let mut step = 0u32;
     let progress = |s: &Arc<Mutex<AppState>>, c: &egui::Context, st: &mut u32| {
@@ -423,72 +629,103 @@ fn read_battery(conn: &mut Connection, state: &Arc<Mutex<AppState>>, ctx: &egui:
 
     let read_u16_becm = |conn: &mut Connection, did: u16| -> Option<u16> {
         read_data_by_identifier(conn, BECM, did).ok().and_then(|d| {
-            if d.len() >= 2 { Some(u16::from_be_bytes([d[0], d[1]])) } else { None }
+            if d.len() >= 2 {
+                Some(u16::from_be_bytes([d[0], d[1]]))
+            } else {
+                None
+            }
         })
     };
 
     let pack_voltage = read_u16_becm(conn, 0x4803).map(|v| v as f32);
     progress(state, ctx, &mut step);
-    let pack_current = read_data_by_identifier(conn, BECM, 0x4802).ok().and_then(|d| {
-        if d.len() >= 2 { Some(i16::from_be_bytes([d[0], d[1]]) as f32 * 0.1) } else { None }
-    });
+    let pack_current = read_data_by_identifier(conn, BECM, 0x4802)
+        .ok()
+        .and_then(|d| {
+            if d.len() >= 2 {
+                Some(i16::from_be_bytes([d[0], d[1]]) as f32 * 0.1)
+            } else {
+                None
+            }
+        });
     progress(state, ctx, &mut step);
     let soc = read_u16_becm(conn, 0x4A89).map(|raw| raw as f32 / 14.75);
     progress(state, ctx, &mut step);
     let soh = read_data_by_identifier(conn, BECM, 0x496D)
-        .ok().and_then(|d| decode::decode_hvsoh(&d).ok());
+        .ok()
+        .and_then(|d| decode::decode_hvsoh(&d).ok());
     progress(state, ctx, &mut step);
-    let cell_max_mv = read_u16_becm(conn, 0xD928);
-    progress(state, ctx, &mut step);
-    let cell_min_mv = None;
-    let cell_avg_mv = None;
-    let cell_delta_mv = None;
-    let temp_max_c = None;
-    let temp_min_c = None;
-    let temp_avg_c = None;
     let capacity_remaining_kwh = None;
     let capacity_total_kwh = None;
-    // Community catalog 0x450F/0x4510 (charge counts) returns NRC 0x31 on 2022 CMA.
-    let charge_count = None;
-    let dc_charge_count = None;
+    // Charging sessions live on the OBC (0xEE20 AC, 0xEE24 DC); the
+    // community catalog's 0x450F/0x4510 return NRC 0x31 on 2022 CMA.
+    let charge = Some(cma::charging::read_charge_stats(conn))
+        .filter(|c| *c != cma::charging::ChargeStats::default());
     let coolant_in_c = read_u16_becm(conn, 0x4804).map(|v| (v as f32 * 0.1) as i8);
     progress(state, ctx, &mut step);
     let coolant_out_c = read_u16_becm(conn, 0x4990).map(|v| (v as f32 * 0.1) as i8);
     progress(state, ctx, &mut step);
 
-    // 0x480E (217 bytes) is static calibration data, not live module temperatures.
-    // Correct module temp DID is still unknown — hiding from UI.
-    let module_temps: Option<ModuleTemps> = None;
-    progress(state, ctx, &mut step);
-
-    let aux_charge = read_data_by_identifier(conn, CEM, 0x4028)
-        .ok()
-        .and_then(|d| decode::decode_accucharge(&d).ok());
-
-    let quiescent_ma = read_data_by_identifier(conn, CEM, 0x4025)
-        .ok()
-        .and_then(|d| decode::decode_quiescent_avg_ma(&d).ok());
-
-    let mut pack = PackCellVoltages {
-        modules: Vec::with_capacity(decode::MODULE_COUNT),
-    };
-    for did in decode::MODULE_VOLTAGE_DID_START..=decode::MODULE_VOLTAGE_DID_END {
-        if let Ok(data) = read_data_by_identifier(conn, BECM, did) {
-            if let Ok(mv) = decode::decode_module_cell_voltages(&data) {
-                pack.modules.push(mv);
-            }
-        }
-        progress(state, ctx, &mut step);
+    // Module temperature sensors: 27 DIDs x 2 sensors. (0x480E, once
+    // tried for this, is not temperatures.) A failed
+    // read keeps its slot as [None, None] so the pairs stay in DID order.
+    // Batched: the 4-byte length is known, so 27 DIDs take 4 requests.
+    let temp_values = decode::MODULE_TEMP_DIDS
+        .iter()
+        .fold(
+            cma::fastread::BatchReader::new(decode::MODULE_TEMP_DIDS.map(|d| (BECM, d))),
+            |r, &d| r.with_len(BECM, d, 4),
+        )
+        .read(conn);
+    let mut temps = PackModuleTemps::default();
+    for did in decode::MODULE_TEMP_DIDS {
+        let pair = temp_values
+            .get(&(BECM, did))
+            .and_then(|d| decode::decode_module_temps(d).ok())
+            .unwrap_or([None, None]);
+        temps.pairs.push(pair);
     }
-    let pack = if pack.modules.is_empty() { None } else { Some(pack) };
+    progress(state, ctx, &mut step);
+    let module_temps = (temps.count() > 0).then_some(temps);
+    let to_i8 = |t: f32| t.round().clamp(i8::MIN as f32, i8::MAX as f32) as i8;
+    let temp_min_c = module_temps.as_ref().and_then(|t| t.min()).map(to_i8);
+    let temp_max_c = module_temps.as_ref().and_then(|t| t.max()).map(to_i8);
+    let temp_avg_c = module_temps.as_ref().and_then(|t| t.mean()).map(to_i8);
 
-    let temp_hist = read_data_by_identifier(conn, CEM, 0x414B)
-        .ok()
-        .and_then(|d| decode::decode_temperature_histogram(&d).ok());
+    // CEM 12V values in one batched read (two of them share the composite
+    // 0xEDC1, so it is read once for both).
+    let cem_12v = cma::fastread::BatchReader::new([
+        (CEM, 0x4028),
+        (CEM, 0x4025),
+        (CEM, 0x414B),
+        (CEM, 0x40D7),
+    ])
+    .read(conn);
+    let cem = |did: u16| cem_12v.get(&(CEM, did));
+    let aux_charge = cem(0x4028).and_then(|d| decode::decode_accucharge(d).ok());
+    let quiescent_ma = cem(0x4025).and_then(|d| decode::decode_quiescent_avg_ma(d).ok());
 
-    let quiescent_hist = read_data_by_identifier(conn, CEM, 0x40D7)
-        .ok()
-        .and_then(|d| decode::decode_quiescent_histogram(&d).ok());
+    // Per-module cell voltages (positional), then the per-cell series,
+    // checked against each other so another pack layout can't produce
+    // wrong per-cell numbers.
+    let module_read = cma::battery::read_module_voltages(conn);
+    progress(state, ctx, &mut step);
+    let (cells, cell_layout) = cma::battery::read_cells(conn, module_read.module_cells());
+    progress(state, ctx, &mut step);
+    let pack = (module_read.pack.read_count() > 0).then_some(module_read.pack);
+
+    // Cell min/mean/max from the 0.1 mV series when it was read.
+    let fine_stats = cells.voltages_mv.as_deref().and_then(CellStats::of);
+    let to_mv = |v: f32| v.round() as u16;
+    let cell_max_mv = fine_stats
+        .map(|s| to_mv(s.max))
+        .or_else(|| read_u16_becm(conn, 0xD928));
+    let cell_min_mv = fine_stats.map(|s| to_mv(s.min));
+    let cell_avg_mv = fine_stats.map(|s| to_mv(s.mean));
+    let cell_delta_mv = fine_stats.map(|s| to_mv(s.spread()));
+
+    let temp_hist = cem(0x414B).and_then(|d| decode::decode_temperature_histogram(d).ok());
+    let quiescent_hist = cem(0x40D7).and_then(|d| decode::decode_quiescent_histogram(d).ok());
 
     // Pack temperature from BECM 0x4980: 3 × u16, Kelvin × 100
     let pack_temp_c = read_data_by_identifier(conn, BECM, 0x4980)
@@ -503,28 +740,127 @@ fn read_battery(conn: &mut Connection, state: &Arc<Mutex<AppState>>, ctx: &egui:
         });
 
     BatteryData {
-        soh, soc, pack_voltage, pack_current,
-        cell_max_mv, cell_min_mv, cell_avg_mv, cell_delta_mv,
-        temp_max_c, temp_min_c, temp_avg_c,
-        capacity_remaining_kwh, capacity_total_kwh,
-        charge_count, dc_charge_count,
-        coolant_in_c, coolant_out_c,
+        soh,
+        soc,
+        pack_voltage,
+        pack_current,
+        cell_max_mv,
+        cell_min_mv,
+        cell_avg_mv,
+        cell_delta_mv,
+        temp_max_c,
+        temp_min_c,
+        temp_avg_c,
+        capacity_remaining_kwh,
+        capacity_total_kwh,
+        charge,
+        coolant_in_c,
+        coolant_out_c,
         module_count: pack.as_ref().map(|p| p.modules.len() as u8),
-        cells_per_module: pack.as_ref().map(|_| 12u8),
+        // 12 physical cells per module (4 groups × 3 in parallel) is only
+        // known for the verified 108-group pack.
+        cells_per_module: cell_layout.is_verified_108().then_some(12u8),
         module_temps,
-        aux_charge, quiescent_ma, pack, temp_hist, quiescent_hist, pack_temp_c,
+        cells,
+        cell_layout,
+        aux_charge,
+        quiescent_ma,
+        pack,
+        temp_hist,
+        quiescent_hist,
+        pack_temp_c,
     }
 }
 
-fn read_vehicle(conn: &mut Connection) -> VehicleData {
+/// Steps of [`read_vehicle`], for the progress bar.
+const VEHICLE_STEPS: [&str; 13] = [
+    "identity",
+    "service intervals",
+    "trip computer",
+    "clock",
+    "learned consumption",
+    "drive units",
+    "finding ECUs",
+    "odometer copies",
+    "GNSS",
+    "software versions (skipped)",
+    "factory options",
+    "infotainment unit",
+    "telematics",
+];
+
+/// Progress of a multi-step read: shows "Reading vehicle info: `<step>`"
+/// with a bar, and times each step so the slowest can be reported.
+struct StepProgress<'a> {
+    state: &'a Arc<Mutex<AppState>>,
+    ctx: &'a egui::Context,
+    started: std::time::Instant,
+    step_started: std::time::Instant,
+    current: Option<&'static str>,
+    done: u32,
+    times: Vec<(&'static str, f32)>,
+}
+
+impl<'a> StepProgress<'a> {
+    fn new(state: &'a Arc<Mutex<AppState>>, ctx: &'a egui::Context) -> Self {
+        let now = std::time::Instant::now();
+        StepProgress {
+            state,
+            ctx,
+            started: now,
+            step_started: now,
+            current: None,
+            done: 0,
+            times: Vec::new(),
+        }
+    }
+
+    /// Finish the previous step (if any) and start `name`.
+    fn step(&mut self, name: &'static str) {
+        self.finish_current();
+        self.current = Some(name);
+        let mut s = self.state.lock().unwrap();
+        s.status = format!("Reading vehicle info: {name}…");
+        s.scan_progress = Some((self.done, VEHICLE_STEPS.len() as u32));
+        drop(s);
+        self.ctx.request_repaint();
+    }
+
+    fn finish_current(&mut self) {
+        if let Some(prev) = self.current.take() {
+            self.times
+                .push((prev, self.step_started.elapsed().as_secs_f32()));
+            self.done += 1;
+        }
+        self.step_started = std::time::Instant::now();
+    }
+
+    /// "in 14.2 s (slowest: software versions 6.1 s)".
+    fn summary(mut self) -> String {
+        self.finish_current();
+        let total = self.started.elapsed().as_secs_f32();
+        match self.times.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+            Some((name, t)) => format!("in {total:.1} s (slowest: {name} {t:.1} s)"),
+            None => format!("in {total:.1} s"),
+        }
+    }
+}
+
+fn read_vehicle(
+    conn: &mut Connection,
+    state: &Arc<Mutex<AppState>>,
+    ctx: &egui::Context,
+) -> (VehicleData, String) {
+    let mut progress = StepProgress::new(state, ctx);
+    progress.step(VEHICLE_STEPS[0]);
     let vin = read_data_by_identifier(conn, CEM, 0xF190)
         .ok()
         .map(|d| String::from_utf8_lossy(&d).to_string());
 
-    let factory_lines = read_data_by_identifier(conn, CEM, 0xF114)
+    let factory_fields = read_data_by_identifier(conn, CEM, 0xF114)
         .ok()
         .and_then(|d| decode::decode_factory_record(&d).ok())
-        .map(|r| r.records)
+        .map(|r| r.fields())
         .unwrap_or_default();
 
     let key_pos = read_data_by_identifier(conn, CEM, 0xDD0A)
@@ -554,12 +890,16 @@ fn read_vehicle(conn: &mut Connection) -> VehicleData {
         }
     }
 
+    progress.step(VEHICLE_STEPS[1]);
     let service_interval_km = read_data_by_identifier(conn, DIM, 0xDCC5)
-        .ok().and_then(|d| decode::decode_km_service_interval(&d).ok());
+        .ok()
+        .and_then(|d| decode::decode_km_service_interval(&d).ok());
     let service_interval_days = read_data_by_identifier(conn, DIM, 0xDCC6)
-        .ok().and_then(|d| decode::decode_days_service_interval(&d).ok());
+        .ok()
+        .and_then(|d| decode::decode_days_service_interval(&d).ok());
     let service_interval_hours = read_data_by_identifier(conn, DIM, 0xDCC7)
-        .ok().and_then(|d| decode::decode_motor_hours_service_interval(&d).ok());
+        .ok()
+        .and_then(|d| decode::decode_motor_hours_service_interval(&d).ok());
 
     let (service_since_km, service_since_days, service_since_hours) =
         read_data_by_identifier(conn, DIM, 0xD906)
@@ -575,12 +915,68 @@ fn read_vehicle(conn: &mut Connection) -> VehicleData {
             .map(|u| (Some(u.km), Some(u.days), Some(u.motor_hours)))
             .unwrap_or((None, None, None));
 
-    VehicleData {
-        vin, factory_lines, key_pos, uptime_secs, odometer_km, tamper,
-        service_interval_km, service_interval_days, service_interval_hours,
-        service_since_km, service_since_days, service_since_hours,
-        service_used_km, service_used_days, service_used_hours,
-    }
+    progress.step(VEHICLE_STEPS[2]);
+    let trip = Some(read_trip_computer(conn)).filter(|t| *t != TripComputer::default());
+    progress.step(VEHICLE_STEPS[3]);
+    let clock = read_dim_clock(conn);
+    progress.step(VEHICLE_STEPS[4]);
+    let learned = cma::consumption::read_learned_consumption(conn);
+    progress.step(VEHICLE_STEPS[5]);
+    let drive_usage = cma::drive_usage::read_drive_usage(conn);
+    // Only ECUs that answer a one-at-a-time probe, so nothing is sent to
+    // addresses that aren't there.
+    progress.step(VEHICLE_STEPS[6]);
+    let addresses = cma::probe::present_addresses(conn);
+    progress.step(VEHICLE_STEPS[7]);
+    let odometer_check =
+        Some(cma::odometer::read_odometers(conn, &addresses)).filter(|c| !c.readings.is_empty());
+    progress.step(VEHICLE_STEPS[8]);
+    let gnss = cma::gnss::read_gnss(conn);
+    let position = cma::gnss::read_position(conn);
+    // All registry ECUs in parallel; ECUs that don't answer are left out.
+    // Software versions are not read here; they have their own guarded,
+    // one-at-a-time read (`polestar-diag software`).
+    progress.step(VEHICLE_STEPS[9]);
+    let software: Vec<EcuSoftware> = Vec::new();
+    progress.step(VEHICLE_STEPS[10]);
+    let build_options = cma::build_options::read_build_options(conn);
+    progress.step(VEHICLE_STEPS[11]);
+    let ihu = cma::ihu::read_ihu(conn);
+    progress.step(VEHICLE_STEPS[12]);
+    let tcam = cma::tcam::read_tcam(conn);
+    let timing = progress.summary();
+
+    (
+        VehicleData {
+            vin,
+            factory_fields,
+            key_pos,
+            uptime_secs,
+            odometer_km,
+            tamper,
+            service_interval_km,
+            service_interval_days,
+            service_interval_hours,
+            service_since_km,
+            service_since_days,
+            service_since_hours,
+            service_used_km,
+            service_used_days,
+            service_used_hours,
+            trip,
+            clock,
+            software,
+            gnss,
+            position,
+            learned,
+            drive_usage,
+            odometer_check,
+            build_options,
+            ihu,
+            tcam,
+        },
+        timing,
+    )
 }
 
 fn scan_dtcs(conn: &mut Connection, state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> DtcData {
@@ -599,26 +995,27 @@ fn scan_dtcs(conn: &mut Connection, state: &Arc<Mutex<AppState>>, ctx: &egui::Co
     });
 
     let mut dtcs = Vec::new();
-    for r in probe_results.iter().filter(|r| r.present && r.ecu.supports_dtc) {
+    for r in probe_results
+        .iter()
+        .filter(|r| r.present && r.ecu.supports_dtc)
+    {
         if let Ok(reports) = read_dtc_by_status_mask(conn, r.ecu.address, 0x20) {
             for d in reports {
                 let resolved = resolve(d.raw, d.status, Some(r.ecu));
 
                 let snapshot_raw = read_dtc_snapshot(conn, r.ecu.address, d.raw, 0xFF).ok();
-                let snapshot = snapshot_raw.as_ref()
+                let snapshot = snapshot_raw
+                    .as_ref()
                     .and_then(|data| decode::decode_dtc_snapshot(data).ok());
 
                 let extended = read_dtc_extended_data(conn, r.ecu.address, d.raw, 0xFF)
                     .ok()
                     .and_then(|data| decode::decode_dtc_extended(&data).ok());
 
-                let large_snapshot = snapshot_raw.as_ref()
-                    .filter(|d| d.len() > 100)
-                    .cloned();
+                let large_snapshot = snapshot_raw.as_ref().filter(|d| d.len() > 100).cloned();
 
                 dtcs.push(DtcDetail {
                     resolved,
-                    ecu_address: r.ecu.address,
                     snapshot,
                     extended,
                     snapshot_raw: large_snapshot,
@@ -627,33 +1024,29 @@ fn scan_dtcs(conn: &mut Connection, state: &Arc<Mutex<AppState>>, ctx: &egui::Co
         }
     }
 
-    DtcData { probe_results, dtcs, cem_uptime_secs }
+    DtcData {
+        probe_results,
+        dtcs,
+        cem_uptime_secs,
+    }
 }
 
 use eframe::egui;
 
+/// Demo software versions (invented part numbers), as the guarded read would
+/// return them.
+pub fn demo_software() -> Vec<EcuSoftware> {
+    cma::demo::software()
+}
+
+/// Synthetic state with made-up sample data, used by `--demo` to show the UI
+/// without a car. The values come from [`cma::demo`], shared with the mobile
+/// apps' demo mode.
 pub fn demo_state() -> AppState {
-    let mut modules = Vec::with_capacity(27);
-    let base_voltages: [u16; 27] = [
-        3634, 3635, 3637, 3635, 3633, 3631, 3631, 3633, 3632,
-        3631, 3631, 3630, 3630, 3630, 3634, 3634, 3634, 3635,
-        3632, 3635, 3632, 3630, 3633, 3632, 3634, 3635, 3636,
-    ];
-    for &base in &base_voltages {
-        modules.push(decode::ModuleCellVoltages {
-            cells_mv: [base, base + 1, base + 2, base + 3],
-        });
-    }
-    let pack = PackCellVoltages { modules };
-
-    let temp_hist = decode::TemperatureHistogram {
-        total: 9992,
-        bins: [0, 0, 0, 30, 878, 3482, 3871, 1584, 145, 2, 0, 0],
-    };
-
-    let quiescent_hist = decode::QuiescentHistogram {
-        bins: [19, 17, 713, 2660, 510, 18, 3],
-    };
+    use cma::demo;
+    let pack = demo::pack();
+    let module_temps = demo::module_temps();
+    let to_i8 = |t: f32| t.round() as i8;
 
     let battery = BatteryData {
         soh: Some(91.14),
@@ -664,44 +1057,38 @@ pub fn demo_state() -> AppState {
         cell_min_mv: Some(3629),
         cell_avg_mv: Some(3634),
         cell_delta_mv: Some(8),
-        temp_max_c: Some(22),
-        temp_min_c: Some(19),
-        temp_avg_c: Some(21),
+        temp_max_c: module_temps.max().map(to_i8),
+        temp_min_c: module_temps.min().map(to_i8),
+        temp_avg_c: module_temps.mean().map(to_i8),
         capacity_remaining_kwh: Some(49.4),
         capacity_total_kwh: Some(71.1),
-        charge_count: Some(412),
-        dc_charge_count: Some(28),
+        charge: Some(demo::charge()),
         coolant_in_c: Some(20),
         coolant_out_c: Some(19),
-        module_count: Some(27),
+        module_count: Some(pack.modules.len() as u8),
         cells_per_module: Some(12),
-        module_temps: None,
+        module_temps: Some(module_temps),
+        cells: demo::cells(),
+        cell_layout: CellLayout::Cells(decode::CELL_COUNT),
         aux_charge: Some(79.9),
         quiescent_ma: Some(47.8),
         pack: Some(pack),
-        temp_hist: Some(temp_hist),
-        quiescent_hist: Some(quiescent_hist),
+        temp_hist: Some(demo::temp_histogram()),
+        quiescent_hist: Some(demo::quiescent_histogram()),
         pack_temp_c: Some(26.85),
     };
 
+    let km = demo::ODOMETER_KM;
     let vehicle = VehicleData {
-        vin: Some("LPSVSEDEXXXXXXXXX".to_string()),
-        factory_lines: vec![
-            "LPSVSEDEXXXXXXXXX".to_string(),
-            "000000000".to_string(),
-            "534".to_string(),
-            "000000".to_string(),
-            "RF80".to_string(),
-        ],
+        vin: Some(demo::VIN.to_string()),
+        factory_fields: demo::factory_fields(),
         key_pos: Some(0x02),
         uptime_secs: Some(138_565_085.8),
-        odometer_km: Some(54244),
-        tamper: vec![
-            ("DIM".to_string(), 54244),
-            ("CEM".to_string(), 54244),
-            ("SRS".to_string(), 54244),
-            ("BCM2".to_string(), 54244),
-        ],
+        odometer_km: Some(km),
+        tamper: ["DIM", "CEM", "SRS", "BCM2"]
+            .iter()
+            .map(|n| (n.to_string(), km))
+            .collect(),
         service_interval_km: Some(30_000),
         service_interval_days: Some(720),
         service_interval_hours: Some(1300),
@@ -711,6 +1098,19 @@ pub fn demo_state() -> AppState {
         service_used_km: Some(1272),
         service_used_days: Some(17),
         service_used_hours: Some(19),
+        trip: Some(demo::trip()),
+        clock: Some(demo::clock()),
+        // Empty until "Read software versions" (like the real car); the
+        // demo command handler fills it with demo_software().
+        software: Vec::new(),
+        gnss: Some(demo::gnss()),
+        position: None,
+        odometer_check: Some(demo::odometer_check()),
+        build_options: demo::build_options(),
+        ihu: Some(demo::ihu()),
+        tcam: Some(demo::tcam()),
+        drive_usage: demo::drive_usage(),
+        learned: demo::learned(),
     };
 
     let dtc_entries: &[(u16, [u8; 3], u8)] = &[
@@ -729,7 +1129,6 @@ pub fn demo_state() -> AppState {
         let resolved = resolve(raw, status, ecu);
         dtcs.push(DtcDetail {
             resolved,
-            ecu_address: addr,
             snapshot_raw: None,
             snapshot: Some(decode::DtcSnapshot {
                 uptime_secs: Some(113_148_031.3),
@@ -766,7 +1165,11 @@ pub fn demo_state() -> AppState {
         });
     }
 
-    let dtc_data = DtcData { probe_results, dtcs, cem_uptime_secs: Some(138_565_085.8) };
+    let dtc_data = DtcData {
+        probe_results,
+        dtcs,
+        cem_uptime_secs: Some(138_565_085.8),
+    };
 
     let did_scan = DidScanData {
         ecu_name: "BECM".to_string(),
@@ -785,11 +1188,13 @@ pub fn demo_state() -> AppState {
             (0x4972, vec![0x00, 0x0A]),
             (0x4973, vec![0x27, 0x10]),
             (0x4980, vec![0x75, 0x30, 0x75, 0x30, 0x75, 0x30]),
-            (0x4982, vec![
-                0x46, 0xB9, 0x46, 0x6D, 0x47, 0x5B, 0x47, 0x33,
-                0x46, 0xE7, 0x46, 0xDA, 0x47, 0x01, 0x47, 0x17,
-                0x47, 0x37, 0x46, 0xC2, 0x46, 0xB9, 0x46, 0x6D,
-            ]),
+            (
+                0x4982,
+                vec![
+                    0x46, 0xB9, 0x46, 0x6D, 0x47, 0x5B, 0x47, 0x33, 0x46, 0xE7, 0x46, 0xDA, 0x47,
+                    0x01, 0x47, 0x17, 0x47, 0x37, 0x46, 0xC2, 0x46, 0xB9, 0x46, 0x6D,
+                ],
+            ),
             (0x4996, vec![0x03, 0x84, 0x03, 0x83]),
             (0x4997, vec![0x03, 0x84, 0x03, 0x85]),
             (0x49A0, vec![0x09, 0xE7, 0x09, 0x99]),

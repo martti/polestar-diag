@@ -311,7 +311,8 @@ mod tests {
 
     #[test]
     fn vehicle_announcement_extracts_vin() {
-        let payload = b"LPSVSEDEXXXXXXXXX\x10\x21\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x01\x20";
+        let payload =
+            b"LPSVSEDEXXXXXXXXX\x10\x21\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x01\x20";
         let va = VehicleAnnouncement::parse(payload).unwrap();
         assert_eq!(va.vin_str(), Some("LPSVSEDEXXXXXXXXX"));
         assert_eq!(va.logical_address, 0x1021);
@@ -342,5 +343,20 @@ mod tests {
         assert_eq!(buf, vec![0x0E, 0x80, 0x1A, 0x01, 0x22, 0xF1, 0x90]);
         let parsed = DiagnosticMessage::parse(&buf).unwrap();
         assert_eq!(parsed.user_data, vec![0x22, 0xF1, 0x90]);
+    }
+
+    #[test]
+    fn routing_activation_default_for() {
+        // default_for fills the tester address, type 0 and zeroed reserved fields.
+        let r = RoutingActivationRequest::default_for(0x0E80);
+        assert_eq!(r.source_address, 0x0E80);
+        assert_eq!(r.activation_type, 0x00);
+        assert_eq!(r.reserved_iso, [0; 4]);
+        assert_eq!(r.reserved_oem, Some([0; 4]));
+        // It encodes to the 11-byte form and parses back unchanged.
+        let mut buf = Vec::new();
+        r.encode_into(&mut buf);
+        assert_eq!(buf, [0x0E, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(RoutingActivationRequest::parse(&buf).unwrap(), r);
     }
 }

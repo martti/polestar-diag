@@ -30,16 +30,70 @@ pub mod probe;
 /// Live-data PID catalogue (pollable DIDs + decoders).
 pub mod live;
 
+/// Full-range DID sweeps (saved as JSON) and diffs between sweeps.
+pub mod sweep;
+
+/// Reading the pack's cell data without assuming its layout.
+pub mod battery;
+
+/// DIM trip computer (TM/TA trip meters, range, displayed SoC).
+pub mod trip;
+
+/// GNSS status from the TCAM NMEA buffer (location data).
+pub mod gnss;
+
+/// Software identification (part numbers, version strings) per ECU.
+pub mod ident;
+
+/// A plain data report (Markdown) of everything the tool reads.
+pub mod report;
+
+/// Odometer copies from every ECU and how well they agree.
+pub mod odometer;
+
+/// Recorded usage of the drive units (operating time, torque and temperature bands).
+pub mod drive_usage;
+
+/// Learned consumption per speed band (VCU1).
+pub mod consumption;
+
+/// Factory option list (CEM `0xC010`): fitted / supported / not offered.
+pub mod build_options;
+
+/// Infotainment head unit: software identity and update-order history.
+pub mod ihu;
+
+/// Telematics (TCAM) connectivity: backend, broker, pings, failsafe log.
+pub mod tcam;
+
+/// Lifetime charging statistics (AC/DC sessions) from the OBC.
+pub mod charging;
+
+/// Composite DIDs (one read returning many DIDs) and their layouts.
+pub mod composite;
+
+/// Sample data for demo mode, shared by the desktop GUI and the mobile apps.
+pub mod demo;
+
+/// Fast batched reads (multi-DID requests, pipelined across ECUs).
+pub mod fastread;
+
+/// Pipelined request engine for multi-ECU reads, with the in-flight cap.
+pub mod bus;
+
+#[cfg(test)]
+pub(crate) mod testbus;
+
 pub use decode::{
     decode_accucharge, decode_days_service_interval, decode_dtc_extended, decode_dtc_snapshot,
-    decode_factory_record, decode_gps, decode_hvsoh, decode_keypos_raw,
-    decode_km_service_interval, decode_module_cell_voltages,
-    decode_motor_hours_service_interval, decode_quiescent_avg_ma,
-    decode_quiescent_histogram, decode_service_since, decode_service_used, decode_side,
-    decode_tamper_km, decode_temperature_histogram, decode_time_seconds, format_uptime_age,
-    DecodeError, DtcExtended, DtcSnapshot, FactoryField, FactoryRecord, GpsFix,
-    ModuleCellVoltages, PackCellVoltages, QuiescentHistogram, ServiceIntervalsSince,
-    ServiceIntervalsUsed, Side, TemperatureHistogram, MODULE_COUNT,
+    decode_factory_record, decode_gps, decode_hvsoh, decode_keypos_raw, decode_km_service_interval,
+    decode_module_cell_voltages, decode_module_temps, decode_motor_hours_service_interval,
+    decode_quiescent_avg_ma, decode_quiescent_histogram, decode_service_since, decode_service_used,
+    decode_side, decode_tamper_km, decode_temperature_histogram, decode_time_seconds,
+    format_uptime_age, CellLayout, CellSeries, CellStats, DecodeError, DtcExtended, DtcSnapshot,
+    FactoryField, FactoryRecord, GpsFix, ModuleCellVoltages, MonitoringNode, PackCellVoltages,
+    PackModuleTemps, QuiescentHistogram, ServiceIntervalsSince, ServiceIntervalsUsed, Side,
+    TemperatureHistogram, MODULE_COUNT, MODULE_TEMP_DIDS, MODULE_TEMP_UNFITTED_RAW,
     MODULE_VOLTAGE_DID_END, MODULE_VOLTAGE_DID_START,
 };
 pub use did::{DidInfo, DidKind, DIDS};

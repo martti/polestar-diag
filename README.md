@@ -63,7 +63,7 @@ For example [this](https://speedxperts.com/product/bmw-enet-cable-ethernet-for-i
 
 ## Requirements
 
-- Rust 1.75+
+- Rust 1.95+
 - Ethernet connection to the car (DoIP, port 13400)
 
 ## Running tests

@@ -1,3 +1,5 @@
+//! Build script: embeds the app icon and product metadata on Windows.
+
 fn main() {
     #[cfg(windows)]
     {

@@ -1,0 +1,13 @@
+code: U2C3681
+category: U
+default_ecu: SAS
+title: null
+description: null
+sources: []
+seen_on:
+  - vin_redacted: "LPSVSE..."
+    date: "2026-05-17"
+    notes: |
+      Pending status (0x20) on captured Polestar 2 P6 E400V6 2022.
+      U-prefix indicates network/communication category.
+license: "CC-BY-SA-4.0"

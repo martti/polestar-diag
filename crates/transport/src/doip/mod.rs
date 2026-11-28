@@ -73,18 +73,16 @@ impl Message {
         }
         let payload_bytes = &buf[HEADER_LEN..expected_len];
         let payload = match header.payload_type {
-            PayloadType::VEHICLE_IDENTIFICATION_REQUEST => {
-                Payload::VehicleIdentificationRequest
-            }
+            PayloadType::VEHICLE_IDENTIFICATION_REQUEST => Payload::VehicleIdentificationRequest,
             PayloadType::VEHICLE_ANNOUNCEMENT => {
                 Payload::VehicleAnnouncement(VehicleAnnouncement::parse(payload_bytes)?)
             }
-            PayloadType::ROUTING_ACTIVATION_REQUEST => Payload::RoutingActivationRequest(
-                RoutingActivationRequest::parse(payload_bytes)?,
-            ),
-            PayloadType::ROUTING_ACTIVATION_RESPONSE => Payload::RoutingActivationResponse(
-                RoutingActivationResponse::parse(payload_bytes)?,
-            ),
+            PayloadType::ROUTING_ACTIVATION_REQUEST => {
+                Payload::RoutingActivationRequest(RoutingActivationRequest::parse(payload_bytes)?)
+            }
+            PayloadType::ROUTING_ACTIVATION_RESPONSE => {
+                Payload::RoutingActivationResponse(RoutingActivationResponse::parse(payload_bytes)?)
+            }
             PayloadType::DIAGNOSTIC_MESSAGE => {
                 Payload::DiagnosticMessage(DiagnosticMessage::parse(payload_bytes)?)
             }
@@ -130,7 +128,10 @@ mod roundtrip_tests {
     #[test]
     fn all_fixtures_roundtrip() {
         let cases: &[(&str, &[u8])] = &[
-            ("vehicle_identification_request", VEHICLE_IDENTIFICATION_REQUEST),
+            (
+                "vehicle_identification_request",
+                VEHICLE_IDENTIFICATION_REQUEST,
+            ),
             ("vehicle_announcement", VEHICLE_ANNOUNCEMENT),
             ("routing_activation_request", ROUTING_ACTIVATION_REQUEST),
             ("routing_activation_response", ROUTING_ACTIVATION_RESPONSE),
@@ -149,8 +150,8 @@ mod roundtrip_tests {
             ("tcam_gps_response", TCAM_GPS_RESPONSE),
         ];
         for (name, bytes) in cases {
-            let msg = Message::parse(bytes)
-                .unwrap_or_else(|e| panic!("{}: parse failed: {}", name, e));
+            let msg =
+                Message::parse(bytes).unwrap_or_else(|e| panic!("{}: parse failed: {}", name, e));
             let reencoded = msg.encode();
             assert_eq!(
                 &reencoded[..],

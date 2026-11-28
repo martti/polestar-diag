@@ -67,7 +67,10 @@ impl Corpus {
             by_request.insert(request.clone(), response.clone());
             entries.push(CorpusEntry { request, response });
         }
-        Ok(Corpus { entries, by_request })
+        Ok(Corpus {
+            entries,
+            by_request,
+        })
     }
 
     /// Number of entries in the corpus.
@@ -237,5 +240,56 @@ mod tests {
         assert_eq!(corpus.len(), 1);
         assert_eq!(corpus.entries[0].request, vec![0x01, 0x02]);
         assert_eq!(corpus.entries[0].response, vec![0x03, 0x04]);
+    }
+
+    /// Serialise `(request, response)` pairs into the corpus binary format.
+    fn blob(pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (req, resp) in pairs {
+            out.extend_from_slice(&(req.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(resp.len() as u16).to_le_bytes());
+            out.extend_from_slice(req);
+            out.extend_from_slice(resp);
+        }
+        out
+    }
+
+    #[test]
+    fn response_for_hits_and_misses() {
+        // Exact request bytes find their response; anything else is None.
+        let corpus = Corpus::from_bytes(&blob(&[(&[1, 2], &[3, 4]), (&[5], &[6, 7, 8])])).unwrap();
+        assert_eq!(corpus.response_for(&[1, 2]), Some(&[3u8, 4][..]));
+        assert_eq!(corpus.response_for(&[5]), Some(&[6u8, 7, 8][..]));
+        assert_eq!(corpus.response_for(&[1]), None);
+        assert!(!corpus.is_empty());
+        assert!(Corpus::default().is_empty());
+    }
+
+    #[test]
+    fn corpus_rejects_truncated_blobs() {
+        // A short header or a body shorter than declared is a protocol error.
+        assert!(matches!(
+            Corpus::from_bytes(&[0x01, 0x00]),
+            Err(Error::Protocol(_))
+        ));
+        assert!(matches!(
+            Corpus::from_bytes(&[0x02, 0x00, 0x02, 0x00, 0x01]),
+            Err(Error::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn from_fixture_builds_a_working_mock() {
+        // The CEM VIN exchange, serialised and reloaded, replays through from_fixture.
+        let c = one_entry_corpus();
+        let e = &c.entries[0];
+        let mut mock = MockTransport::from_fixture(&blob(&[(&e.request, &e.response)])).unwrap();
+        assert_eq!(mock.corpus().len(), 1);
+        mock.send(0x1A01, &[0x22, 0xF1, 0x90]).unwrap();
+        assert_eq!(
+            mock.recv().unwrap().1,
+            vec![0x62, 0xF1, 0x90, 0x41, 0x42, 0x43]
+        );
+        assert!(MockTransport::from_fixture(&[0xFF]).is_err());
     }
 }

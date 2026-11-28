@@ -23,6 +23,9 @@ fn keypos_label(pos: u8) -> &'static str {
     }
 }
 
+/// Draw the DTC tab for `data`, or a prompt to scan when `None`. `vehicle`
+/// supplies current odometer, key position and uptime to compare against
+/// each DTC's snapshot.
 pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>, vehicle: Option<&VehicleData>) {
     let Some(d) = data else {
         ui.vertical_centered(|ui| {
@@ -72,11 +75,7 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>, vehicle: Option<&VehicleD
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
 
                     ui.horizontal(|ui| {
-                        let code_text = format!(
-                            "{}-{}",
-                            dtc.ecu_short.unwrap_or("?"),
-                            dtc.code,
-                        );
+                        let code_text = format!("{}-{}", dtc.ecu_short.unwrap_or("?"), dtc.code,);
                         let resp = ui.label(
                             egui::RichText::new(&code_text)
                                 .font(egui::FontId::monospace(16.0))
@@ -146,15 +145,12 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>, vehicle: Option<&VehicleD
                                     if let Some(km) = snap.odometer_km {
                                         ui.label(theme::label("Odometer"));
                                         ui.label(theme::value(&format!("{} km", km)));
-                                        let current = vehicle
-                                            .and_then(|v| v.odometer_km)
-                                            .map(|c| {
+                                        let current =
+                                            vehicle.and_then(|v| v.odometer_km).map(|c| {
                                                 let delta = c.saturating_sub(km);
                                                 format!("{} km (+{})", c, delta)
                                             });
-                                        ui.label(theme::value(
-                                            current.as_deref().unwrap_or("—"),
-                                        ));
+                                        ui.label(theme::value(current.as_deref().unwrap_or("—")));
                                         ui.end_row();
                                     }
 
@@ -174,9 +170,7 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>, vehicle: Option<&VehicleD
                                         let current = vehicle
                                             .and_then(|v| v.key_pos)
                                             .map(|p| keypos_label(p).to_string());
-                                        ui.label(theme::value(
-                                            current.as_deref().unwrap_or("—"),
-                                        ));
+                                        ui.label(theme::value(current.as_deref().unwrap_or("—")));
                                         ui.end_row();
                                     }
 
@@ -185,19 +179,14 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>, vehicle: Option<&VehicleD
                                         ui.label(theme::label("CEM Uptime"));
                                         let days = (secs / 86400.0) as u32;
                                         let hours = ((secs % 86400.0) / 3600.0) as u32;
-                                        ui.label(theme::value(
-                                            &format!("{}d {}h", days, hours),
-                                        ));
-                                        let current = vehicle
-                                            .and_then(|v| v.uptime_secs)
-                                            .map(|c| {
+                                        ui.label(theme::value(&format!("{}d {}h", days, hours)));
+                                        let current =
+                                            vehicle.and_then(|v| v.uptime_secs).map(|c| {
                                                 let d = (c / 86400.0) as u32;
                                                 let h = ((c % 86400.0) / 3600.0) as u32;
                                                 format!("{}d {}h", d, h)
                                             });
-                                        ui.label(theme::value(
-                                            current.as_deref().unwrap_or("—"),
-                                        ));
+                                        ui.label(theme::value(current.as_deref().unwrap_or("—")));
                                         ui.end_row();
                                     }
                                 }
@@ -229,17 +218,19 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>, vehicle: Option<&VehicleD
                                     }
                                     if let Some(secs) = ext.first_occurrence_secs {
                                         ui.label(theme::label("First occurrence"));
-                                        ui.label(theme::value(
-                                            &format_age_relative(secs, d.cem_uptime_secs),
-                                        ));
+                                        ui.label(theme::value(&format_age_relative(
+                                            secs,
+                                            d.cem_uptime_secs,
+                                        )));
                                         ui.label(theme::value(""));
                                         ui.end_row();
                                     }
                                     if let Some(secs) = ext.last_occurrence_secs {
                                         ui.label(theme::label("Last occurrence"));
-                                        ui.label(theme::value(
-                                            &format_age_relative(secs, d.cem_uptime_secs),
-                                        ));
+                                        ui.label(theme::value(&format_age_relative(
+                                            secs,
+                                            d.cem_uptime_secs,
+                                        )));
                                         ui.label(theme::value(""));
                                         ui.end_row();
                                     }
@@ -293,10 +284,13 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>, vehicle: Option<&VehicleD
     });
 }
 
+/// Number of DTCs to show on the tab badge; 0 when no scan has run.
 pub fn badge_count(data: Option<&DtcData>) -> usize {
     data.map_or(0, |d| d.dtcs.len())
 }
 
+/// Plain-text DTC report for copying or saving, with VIN and odometer from
+/// `vehicle` when given.
 pub fn format_report(d: &DtcData, vehicle: Option<&VehicleData>) -> String {
     let mut out = String::new();
     out.push_str("=== Polestar Diagnostics — DTC Report ===\n\n");
@@ -367,4 +361,51 @@ pub fn format_report(d: &DtcData, vehicle: Option<&VehicleData>) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty() -> DtcData {
+        DtcData {
+            probe_results: Vec::new(),
+            dtcs: Vec::new(),
+            cem_uptime_secs: None,
+        }
+    }
+
+    #[test]
+    fn badge_count_is_zero_without_a_scan_or_faults() {
+        assert_eq!(badge_count(None), 0);
+        assert_eq!(badge_count(Some(&empty())), 0);
+    }
+
+    #[test]
+    fn badge_count_counts_every_dtc() {
+        let state = crate::worker::demo_state();
+        let d = state.dtcs.as_ref().unwrap();
+        assert_eq!(badge_count(Some(d)), d.dtcs.len());
+        assert!(!d.dtcs.is_empty());
+    }
+
+    #[test]
+    fn format_report_summarises_and_lists_each_dtc() {
+        let state = crate::worker::demo_state();
+        let d = state.dtcs.as_ref().unwrap();
+        let report = format_report(d, None);
+        assert!(report.starts_with("=== Polestar Diagnostics — DTC Report ==="));
+        assert!(report.contains(&format!("{} DTCs found", d.dtcs.len())));
+        assert!(report.contains("CEM-B171D57"));
+        assert!(!report.contains("VIN:"));
+    }
+
+    #[test]
+    fn format_report_includes_vehicle_header_when_given() {
+        let state = crate::worker::demo_state();
+        let report = format_report(&empty(), state.vehicle.as_ref());
+        assert!(report.contains("VIN: LPSVSEDEXXXXXXXXX"));
+        assert!(report.contains("Odometer: 54244 km"));
+        assert!(report.contains("Probed 0 ECUs, 0 present, 0 DTCs found"));
+    }
 }

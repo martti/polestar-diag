@@ -46,7 +46,9 @@ fn connect_and_read_vin() {
     let ip = discover_first_ip();
 
     let unactivated = Connection::open(ip).expect("TCP connect failed");
-    let mut conn = unactivated.activate_routing().expect("routing activation failed");
+    let mut conn = unactivated
+        .activate_routing()
+        .expect("routing activation failed");
     conn.start_keepalive();
 
     // CEM is at 0x1A01; DID 0xF190 is VIN.
@@ -55,7 +57,10 @@ fn connect_and_read_vin() {
     let vin = std::str::from_utf8(&vin_bytes).expect("VIN not valid UTF-8");
     eprintln!("VIN: {}", vin);
     assert_eq!(vin.len(), 17, "VIN should be 17 characters");
-    assert!(vin.starts_with("LPSV") || vin.starts_with("YSMB"), "unexpected VIN prefix");
+    assert!(
+        vin.starts_with("LPSV") || vin.starts_with("YSMB"),
+        "unexpected VIN prefix"
+    );
 
     conn.stop_keepalive();
 }
@@ -66,7 +71,9 @@ fn connect_and_read_vin() {
 fn read_hv_soh() {
     let ip = discover_first_ip();
     let unactivated = Connection::open(ip).expect("TCP connect failed");
-    let mut conn = unactivated.activate_routing().expect("routing activation failed");
+    let mut conn = unactivated
+        .activate_routing()
+        .expect("routing activation failed");
     conn.start_keepalive();
 
     let params = diagnostic_session_control(&mut conn, 0x1A01, SessionType::Extended)
@@ -94,7 +101,9 @@ fn full_dtc_scan() {
 
     let ip = discover_first_ip();
     let unactivated = Connection::open(ip).expect("TCP connect failed");
-    let mut conn = unactivated.activate_routing().expect("routing activation failed");
+    let mut conn = unactivated
+        .activate_routing()
+        .expect("routing activation failed");
     conn.start_keepalive();
 
     let mut probe_results: Vec<EcuProbeResult> = Vec::new();

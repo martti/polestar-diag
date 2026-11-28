@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 cma = { path = "../cma" }
 transport = { path = "../transport" }
-eframe = "0.34"
+eframe = "0.37"
 uds-dtc = { path = "../uds-dtc" }
 
 [target.'cfg(windows)'.build-dependencies]
@@ -28,3 +28,6 @@ category = "Developer Tool"
 short_description = "Polestar 2 / Volvo CMA diagnostic tool"
 copyright = "2026"
 osx_minimum_system_version = "10.15"
+
+[lints]
+workspace = true

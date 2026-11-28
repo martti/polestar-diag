@@ -1,0 +1,14 @@
+code: C10C054
+category: C
+default_ecu: WAM
+title: null
+description: null
+sources: []
+seen_on:
+  - vin_redacted: "LPSVSE..."
+    date: "2026-05-17"
+    notes: |
+      Persistent active code on captured Polestar 2 P6 E400V6 2022.
+      Status byte 0x2F (confirmed + active + tested-failed-since-clear).
+      WAM = Wireless Access Module.
+license: "CC-BY-SA-4.0"

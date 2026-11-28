@@ -21,8 +21,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::doip::{
-    DiagnosticMessage, Header, HEADER_LEN, Message, Payload, PayloadType, ProtocolVersion,
-    RoutingActivationRequest,
+    DiagnosticMessage, Header, Message, Payload, PayloadType, ProtocolVersion,
+    RoutingActivationRequest, HEADER_LEN,
 };
 use crate::transport::DiagnosticTransport;
 use crate::{Error, Result, DEFAULT_TESTER_ADDRESS, DOIP_PORT};
@@ -110,7 +110,8 @@ pub struct Connection {
 impl Connection {
     /// Open a TCP connection to a DoIP entity. Does NOT activate routing yet.
     pub fn open(addr: IpAddr) -> Result<UnactivatedConnection> {
-        let stream = TcpStream::connect_timeout(&SocketAddr::new(addr, DOIP_PORT), CONNECT_TIMEOUT)?;
+        let stream =
+            TcpStream::connect_timeout(&SocketAddr::new(addr, DOIP_PORT), CONNECT_TIMEOUT)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         Ok(UnactivatedConnection { stream })
@@ -179,9 +180,7 @@ impl DiagnosticTransport for Connection {
                     // We received a response before the ack arrived.
                     // This shouldn't happen per spec but if it does we
                     // can't easily un-read it — for now, return error.
-                    return Err(Error::Protocol(
-                        "diagnostic response arrived before ack",
-                    ));
+                    return Err(Error::Protocol("diagnostic response arrived before ack"));
                 }
                 _ => {
                     return Err(Error::Protocol("expected DiagnosticMessageAck"));

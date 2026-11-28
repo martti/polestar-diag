@@ -80,7 +80,9 @@ pub fn diagnostic_session_control<T: DiagnosticTransport>(
     let body = parse_response(service::DIAGNOSTIC_SESSION_CONTROL, &response)?;
     // Body: [session_echo, P2_hi, P2_lo, P2*_hi, P2*_lo]
     if body.len() < 5 {
-        return Err(Error::Protocol("DiagnosticSessionControl response too short"));
+        return Err(Error::Protocol(
+            "DiagnosticSessionControl response too short",
+        ));
     }
     Ok(SessionParameters {
         session: body[0],
@@ -153,7 +155,9 @@ pub fn read_dtc_by_status_mask<T: DiagnosticTransport>(
         ));
     }
     let dtcs = dtcs_bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| DtcReport {
             raw: [c[0], c[1], c[2]],
             status: c[3],
@@ -234,11 +238,13 @@ pub fn raw_request<T: DiagnosticTransport>(
     if response.is_empty() {
         return Err(Error::Protocol("empty response"));
     }
-    if response[0] == 0x7F && response.len() >= 3 {
-        return Err(Error::UdsNegative {
-            service: response[1],
-            nrc: response[2],
-        });
+    if response[0] == 0x7F {
+        // A negative response must carry service and NRC; a shorter one is
+        // malformed, not a success.
+        return match response.get(1..3) {
+            Some(&[service, nrc]) => Err(Error::UdsNegative { service, nrc }),
+            _ => Err(Error::Protocol("negative response too short")),
+        };
     }
     Ok(response)
 }
@@ -339,5 +345,131 @@ mod tests {
         assert_eq!(data[1], 0xA0);
         assert_eq!(data.len(), 2 + 71);
         assert_eq!(&data[2..4], &[0xF1, 0x20]);
+    }
+
+    use crate::mock::{Corpus, MockTransport};
+    use crate::DEFAULT_TESTER_ADDRESS;
+
+    /// Encode a DoIP 0x8001 diagnostic-message frame.
+    fn frame(src: u16, tgt: u16, uds: &[u8]) -> Vec<u8> {
+        let mut f = vec![0x02, 0xFD, 0x80, 0x01];
+        f.extend_from_slice(&(4 + uds.len() as u32).to_be_bytes());
+        f.extend_from_slice(&src.to_be_bytes());
+        f.extend_from_slice(&tgt.to_be_bytes());
+        f.extend_from_slice(uds);
+        f
+    }
+
+    /// A mock holding synthetic `(target, request, response)` UDS exchanges.
+    fn mock(exchanges: &[(u16, &[u8], &[u8])]) -> MockTransport {
+        let mut blob = Vec::new();
+        for &(target, req, resp) in exchanges {
+            let (rq, rs) = (
+                frame(DEFAULT_TESTER_ADDRESS, target, req),
+                frame(target, DEFAULT_TESTER_ADDRESS, resp),
+            );
+            blob.extend_from_slice(&(rq.len() as u16).to_le_bytes());
+            blob.extend_from_slice(&(rs.len() as u16).to_le_bytes());
+            blob.extend_from_slice(&rq);
+            blob.extend_from_slice(&rs);
+        }
+        MockTransport::new(Corpus::from_bytes(&blob).unwrap())
+    }
+
+    const CEM: u16 = 0x1A01;
+    const B171D57: [u8; 3] = [0x97, 0x1D, 0x57];
+
+    #[test]
+    fn read_dtc_snapshot_returns_body_after_sid() {
+        // Request carries sub 0x04, the DTC and record number; body excludes 0x59.
+        let resp = [
+            0x59, 0x04, 0x97, 0x1D, 0x57, 0x2F, 0x01, 0x01, 0xDD, 0x01, 0x00,
+        ];
+        let mut t = mock(&[(CEM, &[0x19, 0x04, 0x97, 0x1D, 0x57, 0xFF], &resp)]);
+        let body = read_dtc_snapshot(&mut t, CEM, B171D57, 0xFF).unwrap();
+        assert_eq!(body, &resp[1..]);
+    }
+
+    #[test]
+    fn read_dtc_snapshot_negative_response() {
+        // An NRC comes back as a typed UdsNegative.
+        let mut t = mock(&[(
+            CEM,
+            &[0x19, 0x04, 0x97, 0x1D, 0x57, 0x01],
+            &[0x7F, 0x19, 0x31],
+        )]);
+        let err = read_dtc_snapshot(&mut t, CEM, B171D57, 0x01).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::UdsNegative {
+                service: 0x19,
+                nrc: 0x31
+            }
+        ));
+    }
+
+    #[test]
+    fn read_dtc_extended_data_returns_body_after_sid() {
+        // Request carries sub 0x06; body is everything after 0x59.
+        let resp = [0x59, 0x06, 0x97, 0x1D, 0x57, 0x2F, 0x01, 0x05];
+        let mut t = mock(&[(CEM, &[0x19, 0x06, 0x97, 0x1D, 0x57, 0xFF], &resp)]);
+        let body = read_dtc_extended_data(&mut t, CEM, B171D57, 0xFF).unwrap();
+        assert_eq!(body, &resp[1..]);
+    }
+
+    #[test]
+    fn read_dtc_extended_data_rejects_wrong_sid() {
+        // A response to a different service is a protocol error.
+        let mut t = mock(&[(CEM, &[0x19, 0x06, 0x97, 0x1D, 0x57, 0xFF], &[0x62, 0x00])]);
+        assert!(matches!(
+            read_dtc_extended_data(&mut t, CEM, B171D57, 0xFF),
+            Err(Error::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn raw_request_positive_negative_and_empty() {
+        // Positive responses come back whole; 0x7F is typed; empty is a protocol error.
+        let mut t = mock(&[
+            (CEM, &[0x22, 0xF1, 0x90], &[0x62, 0xF1, 0x90, 0x41]),
+            (CEM, &[0x31, 0x01], &[0x7F, 0x31, 0x11]),
+            (CEM, &[0x3E, 0x00], &[]),
+        ]);
+        assert_eq!(
+            raw_request(&mut t, CEM, &[0x22, 0xF1, 0x90]).unwrap(),
+            vec![0x62, 0xF1, 0x90, 0x41]
+        );
+        assert!(matches!(
+            raw_request(&mut t, CEM, &[0x31, 0x01]),
+            Err(Error::UdsNegative {
+                service: 0x31,
+                nrc: 0x11
+            })
+        ));
+        assert!(matches!(
+            raw_request(&mut t, CEM, &[0x3E, 0x00]),
+            Err(Error::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn raw_request_short_7f_is_an_error() {
+        // A 2-byte 0x7F response is a malformed negative response, not a success.
+        let mut t = mock(&[(CEM, &[0x10, 0x01], &[0x7F, 0x10])]);
+        assert!(matches!(
+            raw_request(&mut t, CEM, &[0x10, 0x01]),
+            Err(Error::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn tester_present_broadcast_sends_without_recv() {
+        // Sends 3E 80 to the functional address 0x1FFF and never reads a response.
+        let mut t = mock(&[(0x1FFF, &[0x3E, 0x80], &[0x7E, 0x00])]);
+        tester_present_broadcast(&mut t).unwrap();
+        assert_eq!(t.exchanges_completed, 0);
+        // Any other request bytes would not be in the corpus.
+        let mut other = mock(&[(0x1FFF, &[0x3E, 0x00], &[0x7E, 0x00])]);
+        assert!(tester_present_broadcast(&mut other).is_err());
     }
 }

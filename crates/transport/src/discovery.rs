@@ -106,8 +106,9 @@ pub fn listen_for_announcement(
                     return Ok(vehicle);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-                || e.kind() == std::io::ErrorKind::TimedOut =>
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
             {
                 return Err(crate::Error::Timeout("no vehicle announcement received"));
             }
@@ -144,13 +145,17 @@ pub fn probe(bind: Ipv4Addr, within: Duration) -> crate::Result<Vec<DiscoveredVe
         match socket.recv_from(&mut buf) {
             Ok((n, src)) => {
                 if let Ok(Some(vehicle)) = parse_announcement_datagram(src, &buf[..n]) {
-                    if !vehicles.iter().any(|v| v.logical_address == vehicle.logical_address) {
+                    if !vehicles
+                        .iter()
+                        .any(|v| v.logical_address == vehicle.logical_address)
+                    {
                         vehicles.push(vehicle);
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-                || e.kind() == std::io::ErrorKind::TimedOut =>
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
             {
                 break;
             }
@@ -204,5 +209,44 @@ mod tests {
         assert_eq!(v.logical_address, 0x1021);
         assert_eq!(v.vin_str(), Some("LPSVSEDEXXXXXXXXX"));
         assert_eq!(v.ip, IpAddr::V4(Ipv4Addr::new(169, 254, 4, 10)));
+    }
+
+    #[test]
+    fn from_announcement_copies_fields() {
+        // Synthetic announcement: placeholder VIN, address 0x1021, EID, GID, further action.
+        let payload =
+            b"LPSVSEDEXXXXXXXXX\x10\x21\x00\x11\x22\x33\x44\x55\x00\x00\x00\x00\x00\x00\x00";
+        let ann = VehicleAnnouncement::parse(payload).unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::new(169, 254, 0, 1));
+        let v = DiscoveredVehicle::from_announcement(ip, &ann);
+        assert_eq!(v.ip, ip);
+        assert_eq!(v.vin_str(), Some("LPSVSEDEXXXXXXXXX"));
+        assert_eq!(v.logical_address, 0x1021);
+        assert_eq!(v.eid, [0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    }
+
+    #[test]
+    fn vin_str_none_for_invalid_utf8() {
+        // A VIN with non-UTF-8 bytes yields None rather than garbage.
+        let v = DiscoveredVehicle {
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            vin: [0xFF; 17],
+            logical_address: 0,
+            eid: [0; 6],
+        };
+        assert_eq!(v.vin_str(), None);
+    }
+
+    #[test]
+    fn broadcast_addr_for_link_local_and_other() {
+        // Link-local binds use the subnet broadcast; everything else the limited one.
+        assert_eq!(
+            broadcast_addr_for(Ipv4Addr::new(169, 254, 3, 4)),
+            Ipv4Addr::new(169, 254, 255, 255)
+        );
+        assert_eq!(
+            broadcast_addr_for(Ipv4Addr::UNSPECIFIED),
+            Ipv4Addr::BROADCAST
+        );
     }
 }

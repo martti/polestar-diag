@@ -23,7 +23,7 @@ pub struct EcuInfo {
     /// (0x22). Querying DTC service on these ECUs returns NRC 0x11
     /// (serviceNotSupported). Skip them when scanning DTCs.
     pub supports_dtc: bool,
-        /// Free-form notes about quirks, optionality, or what this ECU does.
+    /// Free-form notes about quirks, optionality, or what this ECU does.
     pub notes: Option<&'static str>,
 }
 
@@ -390,7 +390,8 @@ pub fn lookup(address: u16) -> Option<&'static EcuInfo> {
 
 /// Look up an ECU by short name (case-insensitive).
 pub fn lookup_by_name(name: &str) -> Option<&'static EcuInfo> {
-    ECUS.iter().find(|e| e.short_name.eq_ignore_ascii_case(name))
+    ECUS.iter()
+        .find(|e| e.short_name.eq_ignore_ascii_case(name))
 }
 
 /// All addresses present in the registry, in registration order.
@@ -462,7 +463,11 @@ mod tests {
     #[test]
     fn every_entry_has_a_short_name() {
         for e in ECUS {
-            assert!(!e.short_name.is_empty(), "0x{:04X} missing short name", e.address);
+            assert!(
+                !e.short_name.is_empty(),
+                "0x{:04X} missing short name",
+                e.address
+            );
         }
     }
 
@@ -506,5 +511,14 @@ mod tests {
     fn cem_supports_dtc() {
         let cem = lookup(0x1A01).unwrap();
         assert!(cem.supports_dtc);
+    }
+
+    // addresses() yields every registry address, in registry order.
+    #[test]
+    fn addresses_follow_the_registry() {
+        let a: Vec<u16> = addresses().collect();
+        assert_eq!(a.len(), ECUS.len());
+        assert_eq!(a[0], ECUS[0].address);
+        assert!(a.contains(&0x1A01) && a.contains(&0x1002));
     }
 }

@@ -4,6 +4,8 @@ use crate::theme;
 use crate::worker::DtcData;
 use cma::ecu::ECUS;
 
+/// Draw the ECU map: one tile per known ECU, marked with probe results from
+/// `data` when a scan has run.
 pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>) {
     ui.set_width(ui.available_width());
 
@@ -22,12 +24,10 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>) {
             let rows: Vec<_> = ecus.chunks(cols).collect();
 
             // ECU grid — painter-based tiles
-            for (_row_idx, row) in rows.iter().enumerate() {
+            for row in rows.iter() {
                 let _row_top_y = ui.cursor().min.y;
-                let (row_rect, _) = ui.allocate_exact_size(
-                    egui::Vec2::new(avail, tile_h),
-                    egui::Sense::hover(),
-                );
+                let (row_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::new(avail, tile_h), egui::Sense::hover());
 
                 for (col_idx, ecu) in row.iter().enumerate() {
                     let x = row_rect.min.x + (col_w + gap) * col_idx as f32;
@@ -37,24 +37,34 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>) {
                     );
 
                     let status = data.and_then(|d| {
-                        d.probe_results.iter().find(|r| r.ecu.address == ecu.address)
+                        d.probe_results
+                            .iter()
+                            .find(|r| r.ecu.address == ecu.address)
                     });
-                    let is_online = status.map_or(false, |r| r.present);
+                    let is_online = status.is_some_and(|r| r.present);
                     let dtc_count = data.map_or(0, |d| {
-                        d.dtcs.iter().filter(|dtc| dtc.resolved.ecu_short == Some(ecu.short_name)).count()
+                        d.dtcs
+                            .iter()
+                            .filter(|dtc| dtc.resolved.ecu_short == Some(ecu.short_name))
+                            .count()
                     });
 
                     let p = ui.painter();
 
                     // Tile background
                     p.rect_filled(tile, 0.0, theme::SURFACE);
-                    p.rect_stroke(tile, 0.0, egui::Stroke::new(1.0, theme::LINE_SOFT), egui::StrokeKind::Inside);
+                    p.rect_stroke(
+                        tile,
+                        0.0,
+                        egui::Stroke::new(1.0_f32, theme::LINE_SOFT),
+                        egui::StrokeKind::Inside,
+                    );
 
                     // Address (top-left, mono, small)
                     p.text(
                         egui::Pos2::new(tile.min.x + px, tile.min.y + py),
                         egui::Align2::LEFT_TOP,
-                        &format!("0x{:04X}", ecu.address),
+                        format!("0x{:04X}", ecu.address),
                         egui::FontId::monospace(11.0),
                         theme::TEXT_3,
                     );
@@ -92,19 +102,21 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>) {
                         desc_max_w,
                     );
                     let desc_pos = egui::Pos2::new(tile.min.x + px, tile.min.y + py + 40.0);
-                    let clip = egui::Rect::from_min_size(desc_pos, egui::Vec2::new(desc_max_w, 16.0));
-                    p.with_clip_rect(clip).galley(desc_pos, desc_galley, theme::TEXT_2);
+                    let clip =
+                        egui::Rect::from_min_size(desc_pos, egui::Vec2::new(desc_max_w, 16.0));
+                    p.with_clip_rect(clip)
+                        .galley(desc_pos, desc_galley, theme::TEXT_2);
 
                     // Bottom row: status label + DTC count
                     let bottom_y = tile.max.y - py;
-                    let status_text = if !data.is_some() {
+                    let status_text = if data.is_none() {
                         ""
                     } else if is_online {
                         "OK"
                     } else {
                         "Offline"
                     };
-                    let status_color = if is_online { theme::TEXT_3 } else { theme::TEXT_3 };
+                    let status_color = theme::TEXT_3;
                     if !status_text.is_empty() {
                         p.text(
                             egui::Pos2::new(tile.min.x + px, bottom_y),
@@ -116,7 +128,8 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>) {
                     }
 
                     if dtc_count > 0 {
-                        let dtc_text = format!("{} DTC{}", dtc_count, if dtc_count == 1 { "" } else { "s" });
+                        let dtc_text =
+                            format!("{} DTC{}", dtc_count, if dtc_count == 1 { "" } else { "s" });
                         p.text(
                             egui::Pos2::new(tile.max.x - px, bottom_y),
                             egui::Align2::RIGHT_BOTTOM,
@@ -139,14 +152,24 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>) {
                 let stat_w = (avail - gap * (stat_cols as f32 - 1.0)) / stat_cols as f32;
                 let stat_h = 80.0;
 
-                let (stat_row, _) = ui.allocate_exact_size(
-                    egui::Vec2::new(avail, stat_h),
-                    egui::Sense::hover(),
-                );
+                let (stat_row, _) =
+                    ui.allocate_exact_size(egui::Vec2::new(avail, stat_h), egui::Sense::hover());
 
                 let stats: &[(&str, String, Option<egui::Color32>)] = &[
-                    ("MODULES RESPONDING", format!("{} / {}", present, total), None),
-                    ("TOTAL DTCS", format!("{}", total_dtcs), if total_dtcs > 0 { Some(theme::WARN) } else { None }),
+                    (
+                        "MODULES RESPONDING",
+                        format!("{} / {}", present, total),
+                        None,
+                    ),
+                    (
+                        "TOTAL DTCS",
+                        format!("{}", total_dtcs),
+                        if total_dtcs > 0 {
+                            Some(theme::WARN)
+                        } else {
+                            None
+                        },
+                    ),
                     ("ABSENT", format!("{}", total - present), None),
                 ];
 
@@ -158,7 +181,12 @@ pub fn show(ui: &mut egui::Ui, data: Option<&DtcData>) {
                         egui::Vec2::new(stat_w, stat_h),
                     );
                     p.rect_filled(r, 0.0, theme::SURFACE);
-                    p.rect_stroke(r, 0.0, egui::Stroke::new(1.0, theme::LINE_SOFT), egui::StrokeKind::Inside);
+                    p.rect_stroke(
+                        r,
+                        0.0,
+                        egui::Stroke::new(1.0_f32, theme::LINE_SOFT),
+                        egui::StrokeKind::Inside,
+                    );
 
                     p.text(
                         egui::Pos2::new(r.min.x + px, r.min.y + 16.0),

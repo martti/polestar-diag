@@ -1,3 +1,6 @@
+//! Build script: compiles the community DTC dictionary
+//! (`docs/dtc-dictionary/*.yaml`) into a static table for `cma::lookup`.
+
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::env;
@@ -8,7 +11,9 @@ use std::path::Path;
 #[derive(Deserialize)]
 struct DtcEntry {
     code: String,
+    // Part of the dictionary schema; not used in the generated table.
     #[serde(default)]
+    #[allow(dead_code)]
     default_ecu: Option<String>,
     #[serde(default)]
     title: Option<String>,
@@ -40,14 +45,14 @@ fn main() {
         };
         for entry in read_dir.flatten() {
             let path = entry.path();
-            if path.extension().map_or(true, |e| e != "yaml") {
+            if path.extension().is_none_or(|e| e != "yaml") {
                 continue;
             }
             println!("cargo:rerun-if-changed={}", path.display());
             let Ok(contents) = fs::read_to_string(&path) else {
                 continue;
             };
-            let Ok(dtc): Result<DtcEntry, _> = serde_yaml::from_str(&contents) else {
+            let Ok(dtc): Result<DtcEntry, _> = serde_saphyr::from_str(&contents) else {
                 eprintln!("cargo:warning=failed to parse {}", path.display());
                 continue;
             };
@@ -62,7 +67,11 @@ fn main() {
     let mut f = fs::File::create(&out_path).unwrap();
 
     writeln!(f, "/// Auto-generated from docs/dtc-dictionary/*.yaml").unwrap();
-    writeln!(f, "/// Only includes entries with non-null title or description.").unwrap();
+    writeln!(
+        f,
+        "/// Only includes entries with non-null title or description."
+    )
+    .unwrap();
     writeln!(
         f,
         "pub(crate) fn dictionary_lookup_generated(code: &str) -> Option<(&'static str, &'static str)> {{"
@@ -77,14 +86,7 @@ fn main() {
         for (code, (title, desc)) in &entries {
             let t = title.as_deref().unwrap_or("");
             let d = desc.as_deref().unwrap_or("");
-            writeln!(
-                f,
-                "        {:?} => Some(({:?}, {:?})),",
-                code,
-                t,
-                d,
-            )
-            .unwrap();
+            writeln!(f, "        {:?} => Some(({:?}, {:?})),", code, t, d,).unwrap();
         }
         writeln!(f, "        _ => None,").unwrap();
         writeln!(f, "    }}").unwrap();

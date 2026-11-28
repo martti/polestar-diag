@@ -77,6 +77,19 @@ pub fn probe_all<T: DiagnosticTransport>(transport: &mut T) -> Vec<EcuProbeResul
     results
 }
 
+/// Addresses of the ECUs that answer, found one at a time.
+///
+/// Use this list, not the whole registry, for reads that query many ECUs:
+/// asking absent addresses only adds timeouts and load on the gateway (see
+/// [`crate::bus::SAFE_MAX_IN_FLIGHT`]).
+pub fn present_addresses<T: DiagnosticTransport>(transport: &mut T) -> Vec<u16> {
+    probe_all(transport)
+        .into_iter()
+        .filter(|r| r.present)
+        .map(|r| r.ecu.address)
+        .collect()
+}
+
 /// Probe every ECU, calling `on_result` with each result as it arrives.
 ///
 /// The callback is invoked once per address in registry order. Useful
@@ -153,7 +166,7 @@ mod tests {
         blob.extend_from_slice(&(response.len() as u16).to_le_bytes());
         blob.extend_from_slice(&request);
         blob.extend_from_slice(&response);
-        { eprintln!("neg blob len={}, req[..15]={:02x?}, resp[..15]={:02x?}", blob.len(), &blob[4..19], &blob[19..]); Corpus::from_bytes(&blob).unwrap() }
+        Corpus::from_bytes(&blob).unwrap()
     }
 
     /// Build a one-entry corpus where the response is a UDS negative.
@@ -206,6 +219,14 @@ mod tests {
     }
 
     #[test]
+    fn present_addresses_lists_only_ecus_that_answer() {
+        let corpus =
+            corpus_with_eda0_response(0x1A01, b"\xF1\x20\x00\x00\x00\x00\x00\x00\x20\x41\x41");
+        let mut mock = MockTransport::new(corpus);
+        assert_eq!(present_addresses(&mut mock), vec![0x1A01]);
+    }
+
+    #[test]
     fn ecu_returning_nrc_11_is_classified_not_supported() {
         let corpus = corpus_with_negative_response(0x1B61, 0x11);
         let mut mock = MockTransport::new(corpus);
@@ -243,5 +264,61 @@ mod tests {
         let result = probe_one(&mut mock, cem, 0xEDA0);
         assert!(!result.present);
         assert_eq!(result.failure, Some(ProbeFailure::NoResponse));
+    }
+
+    // probe_all over the replay mock: one result per registry entry, in order,
+    // classified as present / not supported / no response.
+    #[test]
+    fn probe_all_classifies_every_registry_entry() {
+        let mut blob = Vec::new();
+        for (target, resp) in [
+            (
+                0x1A01u16,
+                b"\x62\xED\xA0\xF1\x20\x00\x00\x00\x00\x00\x00\x20\x41\x41".to_vec(),
+            ),
+            (0x1B61, vec![0x7F, 0x22, 0x11]),
+        ] {
+            let (req, resp) = (
+                build_request(target, &[0x22, 0xED, 0xA0]),
+                build_response(target, &resp),
+            );
+            blob.extend_from_slice(&(req.len() as u16).to_le_bytes());
+            blob.extend_from_slice(&(resp.len() as u16).to_le_bytes());
+            blob.extend_from_slice(&req);
+            blob.extend_from_slice(&resp);
+        }
+        let mut mock = MockTransport::new(Corpus::from_bytes(&blob).unwrap());
+        let results = probe_all(&mut mock);
+        assert_eq!(
+            results.iter().map(|r| r.ecu.address).collect::<Vec<_>>(),
+            crate::ecu::addresses().collect::<Vec<_>>()
+        );
+        let by = |a: u16| results.iter().find(|r| r.ecu.address == a).unwrap();
+        assert!(by(0x1A01).present);
+        assert_eq!(
+            by(0x1B61).failure,
+            Some(ProbeFailure::NotSupported { nrc: 0x11 })
+        );
+        assert_eq!(results.iter().filter(|r| r.present).count(), 1);
+        assert!(results
+            .iter()
+            .filter(|r| r.ecu.address != 0x1A01 && r.ecu.address != 0x1B61)
+            .all(|r| r.failure == Some(ProbeFailure::NoResponse)));
+    }
+
+    // probe_all sends only 0x22 0xEDA0, once per registry ECU, one at a time.
+    #[test]
+    fn probe_all_asks_only_eda0_one_ecu_at_a_time() {
+        let mut bus = crate::testbus::TestBus::new().with(
+            0x1A01,
+            0xEDA0,
+            [0xF1, 0x20, 0, 0, 0, 0, 0, 0, 0x20, 0x41, 0x41],
+        );
+        let results = probe_all(&mut bus);
+        assert_eq!(results.iter().filter(|r| r.present).count(), 1);
+        let expected: Vec<(u16, Vec<u16>)> =
+            crate::ecu::addresses().map(|a| (a, vec![0xEDA0])).collect();
+        assert_eq!(bus.requests, expected);
+        assert_eq!(bus.max_in_flight, 1);
     }
 }

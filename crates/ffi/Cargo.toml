@@ -25,9 +25,14 @@ required-features = ["uniffi-cli"]
 uniffi-cli = ["uniffi/cli"]
 
 [dependencies]
-uniffi = { version = "0.28" }
+uniffi = { version = "0.32" }
 thiserror = "2"
 cma = { path = "../cma" }
 uds-dtc = { path = "../uds-dtc" }
 transport = { path = "../transport" }
 if-addrs = "0.15"
+
+# Not `workspace = true`: the workspace forbids `unsafe_code`, which UniFFI's
+# generated scaffolding needs (see the note at the top). Keep the docs lint.
+[lints.rust]
+missing_docs = "warn"

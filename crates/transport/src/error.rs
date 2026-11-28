@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-/// Result type using this crate's [`Error`].
+/// Result type using this crate's [`Error`](enum@Error).
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// All error variants produced by this crate.

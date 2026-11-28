@@ -1,0 +1,13 @@
+code: B171D57
+category: B
+default_ecu: CEM
+title: "CEM software configuration mismatch"
+description: "Internal calibration or configuration data in the Central Electronics Module does not match expected values. Common after software updates or module replacement. Non-critical if vehicle operates normally."
+sources: []
+seen_on:
+  - vin_redacted: "LPSVSE..."
+    date: "2026-05-17"
+    notes: |
+      Persistent active code on captured Polestar 2 P6 E400V6 2022.
+      Status byte 0x2F (confirmed + active + tested-failed-since-clear).
+license: "CC-BY-SA-4.0"

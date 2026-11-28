@@ -67,8 +67,12 @@ pub fn nrc_name(nrc: u8) -> &'static str {
         Nrc::INVALID_KEY => "invalidKey",
         Nrc::EXCEEDED_NUMBER_OF_ATTEMPTS => "exceededNumberOfAttempts",
         Nrc::REQUIRED_TIME_DELAY_NOT_EXPIRED => "requiredTimeDelayNotExpired",
-        Nrc::REQUEST_CORRECTLY_RECEIVED_RESPONSE_PENDING => "requestCorrectlyReceivedResponsePending",
-        Nrc::SUB_FUNCTION_NOT_SUPPORTED_IN_ACTIVE_SESSION => "subFunctionNotSupportedInActiveSession",
+        Nrc::REQUEST_CORRECTLY_RECEIVED_RESPONSE_PENDING => {
+            "requestCorrectlyReceivedResponsePending"
+        }
+        Nrc::SUB_FUNCTION_NOT_SUPPORTED_IN_ACTIVE_SESSION => {
+            "subFunctionNotSupportedInActiveSession"
+        }
         Nrc::SERVICE_NOT_SUPPORTED_IN_ACTIVE_SESSION => "serviceNotSupportedInActiveSession",
         _ => "unknown",
     }

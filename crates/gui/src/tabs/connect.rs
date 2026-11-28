@@ -4,6 +4,8 @@ use std::sync::mpsc::Sender;
 use crate::theme;
 use crate::worker::Command;
 
+/// Draw the connect screen: auto-discover or connect to the IP in `ip_input`,
+/// sending the request on `tx`. `status` is the current status line.
 pub fn show(ui: &mut egui::Ui, tx: &Sender<Command>, ip_input: &mut String, status: &str) {
     ui.add_space(56.0);
 
@@ -51,7 +53,7 @@ pub fn show(ui: &mut egui::Ui, tx: &Sender<Command>, ip_input: &mut String, stat
             // Auto-discover card
             egui::Frame::new()
                 .fill(theme::SURFACE)
-                .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
+                .stroke(egui::Stroke::new(1.0_f32, theme::LINE_SOFT))
                 .inner_margin(egui::Margin::symmetric(32, 28))
                 .show(ui, |ui| {
                     ui.set_width(card_width);
@@ -76,7 +78,7 @@ pub fn show(ui: &mut egui::Ui, tx: &Sender<Command>, ip_input: &mut String, stat
             // Manual address card
             egui::Frame::new()
                 .fill(theme::SURFACE)
-                .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
+                .stroke(egui::Stroke::new(1.0_f32, theme::LINE_SOFT))
                 .inner_margin(egui::Margin::symmetric(32, 28))
                 .show(ui, |ui| {
                     ui.set_width(card_width);
@@ -99,12 +101,8 @@ pub fn show(ui: &mut egui::Ui, tx: &Sender<Command>, ip_input: &mut String, stat
                     });
                     ui.add_space(20.0);
 
-                    if theme::ghost_button_with_icon(
-                        ui,
-                        "Connect manually",
-                        Some(theme::icon_plug),
-                    )
-                    .clicked()
+                    if theme::ghost_button_with_icon(ui, "Connect manually", Some(theme::icon_plug))
+                        .clicked()
                         && !ip_input.is_empty()
                     {
                         let _ = tx.send(Command::Connect {

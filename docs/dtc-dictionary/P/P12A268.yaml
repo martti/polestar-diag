@@ -1,0 +1,15 @@
+code: P12A268
+category: P
+default_ecu: VCU1
+title: null
+description: null
+sources: []
+seen_on:
+  - vin_redacted: "LPSVSE..."
+    date: "2026-05-17"
+    notes: |
+      Persistent active code on captured Polestar 2 P6 E400V6 2022.
+      Status byte 0x64 (confirmed + pending + tested-this-cycle).
+      VCU1 = Vehicle Control Unit. P12Axx range relates to hybrid/EV
+      drive system per SAE J2012 / ISO 15031-6 generic powertrain codes.
+license: "CC-BY-SA-4.0"

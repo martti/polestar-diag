@@ -55,7 +55,7 @@ impl Header {
         }
         let version_byte = buf[0];
         let inverse = buf[1];
-        if (!version_byte) & 0xFF != inverse {
+        if !version_byte != inverse {
             return Err(crate::Error::Doip("inverse-version mismatch"));
         }
         let version = ProtocolVersion::from_byte(version_byte)
@@ -73,7 +73,7 @@ impl Header {
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         let v = self.version.as_byte();
         out.push(v);
-        out.push((!v) & 0xFF);
+        out.push(!v);
         out.extend_from_slice(&self.payload_type.to_be_bytes());
         out.extend_from_slice(&self.payload_length.to_be_bytes());
     }

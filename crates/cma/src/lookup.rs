@@ -67,8 +67,8 @@ pub fn resolve(raw: [u8; 3], status: u8, ecu: Option<&'static EcuInfo>) -> Resol
     // The FTB lives in the last byte of the raw 3-byte code.
     let ftb_category = ftb_category(raw[2]);
 
-    // Layer 1: dictionary lookup. Currently returns None until the
-    // build script is wired up.
+    // Layer 1: community dictionary (docs/dtc-dictionary, compiled in by
+    // crates/cma/build.rs). Only entries with a title or description count.
     if let Some((title, description)) = dictionary_lookup(&code, ecu_short) {
         return ResolvedDtc {
             raw,
@@ -117,8 +117,7 @@ include!(concat!(env!("OUT_DIR"), "/dtc_dictionary.rs"));
 /// at build time by `build.rs`. Only entries with non-null `title`
 /// or `description` fields are included.
 fn dictionary_lookup(code: &str, _ecu_short: Option<&str>) -> Option<(String, String)> {
-    dictionary_lookup_generated(code)
-        .map(|(t, d)| (t.to_string(), d.to_string()))
+    dictionary_lookup_generated(code).map(|(t, d)| (t.to_string(), d.to_string()))
 }
 
 /// Layer-2 fallback titles based on the first letter of the code.
@@ -248,13 +247,26 @@ mod tests {
 
     #[test]
     fn b_code_falls_back_to_body_fault() {
-        // B171D57 from the seed car. First digit '1' means standard range.
-        let raw = [0x97, 0x1D, 0x57];
+        // B112345: standard range (first digit '1'), and not in the
+        // community dictionary, so it must fall back to the category.
+        let raw = [0x91, 0x23, 0x45];
         let cem = ecu::lookup(0x1A01);
         let r = resolve(raw, 0x2F, cem);
-        assert_eq!(r.code, "B171D57");
+        assert_eq!(r.code, "B112345");
         assert!(r.title.contains("Body"));
         assert!(r.title.contains("standard"));
+        assert_eq!(r.source, ResolutionSource::StandardCategory);
+    }
+
+    #[test]
+    fn dictionary_entry_wins_over_fallback() {
+        // B171D57 from the seed car has a description in
+        // docs/dtc-dictionary/B/B171D57.yaml.
+        let raw = [0x97, 0x1D, 0x57];
+        let r = resolve(raw, 0x2F, ecu::lookup(0x1A01));
+        assert_eq!(r.code, "B171D57");
+        assert_eq!(r.source, ResolutionSource::Dictionary);
+        assert!(r.description.is_some());
     }
 
     #[test]
@@ -288,9 +300,9 @@ mod tests {
 
     #[test]
     fn unknown_ecu_still_resolves() {
-        let raw = [0x97, 0x1D, 0x57];
+        let raw = [0x91, 0x23, 0x45];
         let r = resolve(raw, 0x2F, None);
-        assert_eq!(r.code, "B171D57");
+        assert_eq!(r.code, "B112345");
         assert_eq!(r.ecu_short, None);
         // Falls back to standard category, still produces a useful title.
         assert!(r.title.contains("Body"));

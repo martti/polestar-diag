@@ -256,10 +256,7 @@ mod tests {
 
     #[test]
     fn from_bytes_and_from_u24_agree() {
-        assert_eq!(
-            Dtc::from_bytes([0xEC, 0x72, 0x92]),
-            Dtc::from_u24(0xEC7292),
-        );
+        assert_eq!(Dtc::from_bytes([0xEC, 0x72, 0x92]), Dtc::from_u24(0xEC7292),);
     }
 
     /// Status byte 0x2F appears on the 4 currently-active DTCs in the pcap.
@@ -304,5 +301,40 @@ mod tests {
         assert!(!s.is_confirmed());
         assert!(!s.is_pending());
         assert!(!s.is_currently_active());
+    }
+
+    #[test]
+    fn digit2_digit3_fault_type_for_cem_b171d57() {
+        // CEM B171D57 = raw 97 1D 57: digit2 1, digit3 7, fault type 0x57.
+        let dtc = Dtc::from_bytes([0x97, 0x1D, 0x57]);
+        assert_eq!(dtc.digit2(), 1);
+        assert_eq!(dtc.digit3(), 7);
+        assert_eq!(dtc.fault_type(), 0x57);
+    }
+
+    #[test]
+    fn digits_and_fault_type_match_ground_truth_strings() {
+        // For every seed code, the accessors agree with characters of the SAE string.
+        for &(raw, expected) in GROUND_TRUTH {
+            let dtc = Dtc::from_u24(raw);
+            let digit = |i: usize| u8::from_str_radix(&expected[i..i + 1], 16).unwrap();
+            assert_eq!(dtc.digit2(), digit(1), "{expected}");
+            assert_eq!(dtc.digit3(), digit(2), "{expected}");
+            assert_eq!(
+                dtc.fault_type(),
+                u8::from_str_radix(&expected[5..7], 16).unwrap(),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn digit_extremes() {
+        // digit2 spans 0..=3 and digit3 0..=F regardless of the category bits.
+        assert_eq!(Dtc::from_u24(0x000000).digit2(), 0);
+        assert_eq!(Dtc::from_u24(0xFF0000).digit2(), 3);
+        assert_eq!(Dtc::from_u24(0xFF0000).digit3(), 0xF);
+        assert_eq!(Dtc::from_u24(0xC0FFFF).digit3(), 0);
+        assert_eq!(Dtc::from_u24(0x0000FF).fault_type(), 0xFF);
     }
 }

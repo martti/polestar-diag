@@ -4,10 +4,15 @@ use std::sync::mpsc::Sender;
 use crate::theme;
 use crate::worker::{Command, DidScanData};
 
+/// UI state of the DID-scan tab.
 pub struct DidScanState {
+    /// Index of the selected ECU in `cma::ecu::ECUS`.
     pub ecu_idx: usize,
+    /// First DID of the range, as typed (hex, no prefix).
     pub start_hex: String,
+    /// Last DID of the range, as typed (hex, no prefix).
     pub end_hex: String,
+    /// True while the ECU picker is open.
     pub ecu_dropdown_open: bool,
     dropdown_frame: u64,
 }
@@ -24,6 +29,8 @@ impl Default for DidScanState {
     }
 }
 
+/// Draw the DID-scan tab: ECU and range controls that send a sweep on `tx`,
+/// the sweep `progress` as `(done, total)`, and the hits in `data`.
 pub fn show(
     ui: &mut egui::Ui,
     tx: &Sender<Command>,
@@ -40,7 +47,7 @@ pub fn show(
             // ── Controls panel ──
             egui::Frame::new()
                 .fill(theme::SURFACE)
-                .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
+                .stroke(egui::Stroke::new(1.0_f32, theme::LINE_SOFT))
                 .inner_margin(egui::Margin::symmetric(28, 24))
                 .show(ui, |ui| {
                     ui.set_width(avail - 56.0);
@@ -67,7 +74,7 @@ pub fn show(
                     let btn_hovered = btn_response.hovered();
                     let btn_border = if btn_hovered || scan_state.ecu_dropdown_open { theme::ORANGE } else { theme::LINE };
                     ui.painter().rect_filled(btn_rect, 2.0, theme::SURFACE_2);
-                    ui.painter().rect_stroke(btn_rect, 2.0, egui::Stroke::new(1.0, btn_border), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(btn_rect, 2.0, egui::Stroke::new(1.0_f32, btn_border), egui::StrokeKind::Inside);
                     ui.painter().text(
                         egui::Pos2::new(btn_rect.min.x + 14.0, btn_rect.center().y),
                         egui::Align2::LEFT_CENTER,
@@ -90,14 +97,14 @@ pub fn show(
                     }
                     if scan_state.ecu_dropdown_open {
                         let dropdown_w = btn_rect.width();
-                        let popup_id = egui::Id::new("ecu_dropdown_area");
+                        let popup_id = egui::Id::unique("ecu_dropdown_area");
                         let area_resp = egui::Area::new(popup_id)
                             .order(egui::Order::Foreground)
                             .fixed_pos(btn_rect.left_bottom())
                             .show(ui.ctx(), |ui| {
                                 egui::Frame::new()
                                     .fill(theme::SURFACE_2)
-                                    .stroke(egui::Stroke::new(1.0, theme::LINE))
+                                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
                                     .inner_margin(4.0)
                                     .show(ui, |ui| {
                                         ui.set_width(dropdown_w - 10.0);
@@ -150,8 +157,8 @@ pub fn show(
                                     });
                             });
 
-                        if current_frame > scan_state.dropdown_frame + 1 {
-                            if ui.input(|i| i.pointer.any_pressed()) {
+                        if current_frame > scan_state.dropdown_frame + 1
+                            && ui.input(|i| i.pointer.any_pressed()) {
                                 if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                                     if !area_resp.response.rect.contains(pos)
                                         && !btn_rect.contains(pos)
@@ -160,7 +167,6 @@ pub fn show(
                                     }
                                 }
                             }
-                        }
                     }
 
                     ui.add_space(16.0);
@@ -249,7 +255,7 @@ pub fn show(
                 } else {
                     egui::Frame::new()
                         .fill(theme::SURFACE)
-                        .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
+                        .stroke(egui::Stroke::new(1.0_f32, theme::LINE_SOFT))
                         .show(ui, |ui| {
                             ui.set_width(avail);
                             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -287,7 +293,7 @@ pub fn show(
                                     egui::Pos2::new(sep_rect.min.x, sep_rect.min.y),
                                     egui::Pos2::new(sep_rect.min.x + avail, sep_rect.min.y),
                                 ],
-                                egui::Stroke::new(1.0, theme::LINE_SOFT),
+                                egui::Stroke::new(1.0_f32, theme::LINE_SOFT),
                             );
 
                             // Data rows
@@ -299,7 +305,7 @@ pub fn show(
                                             egui::Pos2::new(sep_rect.min.x, sep_rect.min.y),
                                             egui::Pos2::new(sep_rect.min.x + avail, sep_rect.min.y),
                                         ],
-                                        egui::Stroke::new(1.0, theme::LINE_SOFT),
+                                        egui::Stroke::new(1.0_f32, theme::LINE_SOFT),
                                     );
                                 }
 
@@ -329,7 +335,7 @@ pub fn show(
 
                                             let known = cma::did::lookup(*did);
                                             let name = known.map_or_else(
-                                                || String::new(),
+                                                String::new,
                                                 |d| d.symbol.to_string(),
                                             );
 
