@@ -27,7 +27,9 @@ icon = ["crates/gui/icons/AppIcon.icns"]
 category = "Developer Tool"
 short_description = "Polestar 2 / Volvo CMA diagnostic tool"
 copyright = "2026"
-osx_minimum_system_version = "10.15"
+
+[package.metadata.bundle.osx]
+minimum_system_version = "10.15"
 
 [lints]
 workspace = true

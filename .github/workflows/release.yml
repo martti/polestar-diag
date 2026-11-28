@@ -39,7 +39,9 @@ jobs:
           mv "$tmp" crates/gui/Cargo.toml
           echo "Building version $VER"
       - name: Install cargo-bundle
-        run: cargo install cargo-bundle
+        # Pinned: 0.12 changed the metadata layout, so a new release can break
+        # the bundle step. Bump deliberately.
+        run: cargo install cargo-bundle --version 0.12.0 --locked
       - name: Build & bundle .app (unsigned)
         run: cargo bundle --release --target ${{ matrix.target }} -p polestar-diag-gui
       - name: Add Local Network usage description
